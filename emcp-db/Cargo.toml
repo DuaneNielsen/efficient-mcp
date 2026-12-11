@@ -1,6 +1,6 @@
 [package]
 name = "emcp-db"
-description = "Portable database access for framework-v2"
+description = "Portable database access for Efficient MCP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

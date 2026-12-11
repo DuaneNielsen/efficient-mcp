@@ -7,7 +7,7 @@ Snippets use a neutral `item` document in an `items` collection.
 
 ## 1. Running tests
 
-Run from the framework-v2 workspace through the shared queue.
+Run from the repository root.
 
 ```bash
 cargo nextest run --workspace --profile ci

@@ -1,4 +1,4 @@
-# Blue-green deployment of a framework-v2 app
+# Blue-green deployment of an Efficient MCP app
 
 Two colours can serve the same database during cutover. SQLite colours share a data directory on one host. PostgreSQL colours can use private data directories on separate hosts and connect to the same database.
 
