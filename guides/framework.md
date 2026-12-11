@@ -41,16 +41,11 @@ Things that are easy to get wrong, found while building against the pinned libra
     The memory workload is a library function, `workload::run(..)`, not an
     `emcp-memory-workload` binary.
 
-## Not implemented (honest gaps)
+## Testing and distribution
 
-- `telemetry_fields` names are validated at `build()`, but application span and event fields are
-  not filtered against the allow-list. The framework itself records no bodies, payloads or secrets.
-- `emcp.telemetry.dropped` stays 0: the OpenTelemetry batch processor drops spans from its bounded
-  queue (`telemetry.queue.max_spans`) without reporting a count.
-- `--print-effective-config` shows the `app` keys that were set, not `C`'s serde defaults.
-- Query filters do not check a value's JSON type against the field's declared type.
-- `TestServer` runs in-process only; there is no spawned-binary launch mode. The example's tests
-  drive the real binary with `std::process::Command` (`CARGO_BIN_EXE_parts-catalog`).
-- There is no `emcp-testkit negative-control` CLI. Negative controls are ordinary tests that use
-  `FaultInjector` (see `examples/parts-catalog/tests/telemetry_memory_faults.rs`).
-- SDK distribution, packaging, qualification and tool bundling are out of scope for this build.
+Run a compiled service with [BinaryTestServer](TESTER.md#2-servers-and-databases). To verify that
+a behavior check detects an incorrect handler result, run the [example negative control](TESTER.md#10-faults-and-negative-controls).
+
+Applications consume the Rust crates through [Cargo](../README.md#build-your-own-service).
+Building and distributing the application binary, generating client SDKs, and qualifying or
+bundling external tools are responsibilities of the application project.

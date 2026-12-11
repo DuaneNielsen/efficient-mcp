@@ -273,7 +273,7 @@ let committed = ctx.store().transaction(ctx, move |tx| {
   you unlink in the same transaction. No cascades.
 - Document ids are opaque strings that may contain `/`: carry them in bodies or query strings, never
   as path segments, never split them. A changed schema revalidates stored documents at startup (an
-  invalid one refuses start, exit 3). Query filters do not check a value's JSON type.
+  invalid one refuses start, exit 3). Filters on fields with explicit JSON types validate scalar operands and each value in an `In` list. Invalid operands return `INVALID_INPUT`. Equality and inequality with null can still test for missing values.
 
 ## 6. Commit hooks, subscriptions, webhooks
 
@@ -416,7 +416,10 @@ descriptions. They are listed as MCP resources and read at `skill://<name>/SKILL
 - It lives under `app:` in YAML. Precedence: env `<PREFIX>__APP__KEY` over the file over defaults.
   File: `--config <path>`, else `<PREFIX>__CONFIG`, else `./<config_file>`. Unknown keys and bad
   values fail start (exit 2, all violations listed). No hot reload. `<binary> --print-effective-config`
-  prints values with secrets masked (only `app` keys that were set).
+  prints supplied application keys with secrets masked. For a configuration that also derives
+  `Serialize`, register `.config_schema_with_effective_values::<AppConfig>()` to display resolved
+  values, including serde defaults. The display uses declared input properties and masks
+  `writeOnly` values. See the [parts catalog registration](../examples/parts-catalog/src/lib.rs).
 - Own resources go in `AppLifecycle { start(&StartContext), shutdown(&StartContext) }`, registered
   with `.lifecycle(..)`. `StartContext::context()` gives a `Direct` request context for writes.
 
@@ -433,7 +436,11 @@ descriptions. They are listed as MCP resources and read at `skill://<name>/SKILL
   On a REST `emcp.request` span it measures the HTTP response body. Streaming custom routes count
   data frames as the body is consumed. HEAD and bodyless HTTP responses record zero.
 - Your `emcp::tracing` spans and events nest under `emcp.request` and `emcp.handler`. Add field names
-  with `.telemetry_fields(&["item_kind"])`. Metrics: `ctx.metrics().counter("app.items_put").add(1, &[])`
+  with `.telemetry_fields(&["item_kind"])`. The process-wide subscriber uses the first application's
+  declaration. Application message text is retained; keep sensitive data out of messages. Application
+  fields outside the declaration are omitted from logs and exported spans. Framework fields remain
+  available for request correlation. `emcp.telemetry.dropped` counts spans rejected when the export
+  queue is full. Metrics: `ctx.metrics().counter("app.items_put").add(1, &[])`
   (names start `app.`). Framework gauges automatically export both steady-state
   `emcp.process.rss_bytes` and high-water-mark `emcp.process.rss_peak_bytes` over OTLP and in
   `emcp.metrics` snapshots. `GET /_emcp/health` returns `{"status": "ready"}`.
