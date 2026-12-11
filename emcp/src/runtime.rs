@@ -140,8 +140,8 @@ pub async fn start(mut app: App, src: ConfigSource) -> Result<Server, StartupErr
         })?;
     }
     // 2. telemetry.
-    let guard = telemetry::init(&f, app.identity.name);
-    let counters = Arc::new(Counters::default());
+    let guard = telemetry::init(&f, app.identity.name, app.telemetry_fields());
+    let counters = Arc::new(Counters { telemetry_dropped: guard.dropped.clone(), ..Counters::default() });
     // 3. store.
     let store = open_store(&app, &cfg, counters.clone()).await?;
     let events = crate::stream::EventStream::new(f.auth.default_user.clone(), store.clone(), f.event_stream.retention.max_events, f.event_stream.retention.max_age, f.event_stream.keep_alive, f.event_stream.poll).await;

@@ -20,7 +20,7 @@ pub(crate) struct Counters {
     pub cache_hits: AtomicU64,
     pub cache_misses: AtomicU64,
     pub cache_bytes: AtomicI64,
-    pub telemetry_dropped: AtomicU64,
+    pub telemetry_dropped: std::sync::Arc<AtomicU64>,
     pub hooks_dropped: AtomicU64,
     pub hooks_failed: AtomicU64,
     pub hooks_timed_out: AtomicU64,

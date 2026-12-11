@@ -1,9 +1,16 @@
 //! Telemetry: JSON logs on stderr, OpenTelemetry spans and metrics over OTLP/HTTP when
 //! `telemetry.otlp.endpoint` is set.
 //!
-//! Memory: the span queue is bounded (`telemetry.queue.max_spans`, the batch processor drops
-//! when full); metric export is periodic and never retried into memory. The subscriber is
+//! Memory: the span queue is bounded (`telemetry.queue.max_spans`, excess spans increment
+//! `emcp.telemetry.dropped`); metric export is periodic and never retried into memory. The subscriber is
 //! process-global and lives for the process.
+
+mod fields;
+mod queue;
+
+use fields::{ApplicationFields, Declaration};
+use std::sync::atomic::AtomicU64;
+use tracing_subscriber::Layer;
 
 use crate::config::FrameworkConfig;
 use crate::context::TraceParent;
@@ -24,6 +31,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 pub(crate) struct TelemetryGuard {
     pub tracer: Option<SdkTracerProvider>,
     pub meter: Option<SdkMeterProvider>,
+    declaration: Declaration,
+    pub dropped: Arc<AtomicU64>,
 }
 impl TelemetryGuard {
     pub(crate) fn shutdown(&self) {
@@ -79,26 +88,32 @@ pub fn install_capture(level: &str) -> Option<Capture> {
     let tracer = provider.tracer("emcp");
     let w = cap.logs.clone();
     let fmt = tracing_subscriber::fmt::layer().json().with_current_span(false).with_span_list(true).with_writer(move || BufWriter(w.clone()));
+    let guard = TelemetryGuard { tracer: Some(provider), ..Default::default() };
+    let layers = ApplicationFields {
+        declaration: guard.declaration.clone(),
+        inner: fmt.and_then(tracing_opentelemetry::layer().with_tracer(tracer)),
+    };
     let ok = tracing_subscriber::registry()
         .with(filter(level))
-        .with(fmt)
-        .with(tracing_opentelemetry::layer().with_tracer(tracer))
+        .with(layers)
         .try_init()
         .is_ok();
     if !ok {
         return None;
     }
-    let _ = INSTALLED.set(TelemetryGuard { tracer: Some(provider), meter: None });
+    let _ = INSTALLED.set(guard);
     Some(cap)
 }
 
 /// Initialises process telemetry from configuration (no-op if already installed).
-pub(crate) fn init(cfg: &FrameworkConfig, app_name: &str) -> TelemetryGuard {
+pub(crate) fn init(cfg: &FrameworkConfig, app_name: &str, fields: &[&'static str]) -> TelemetryGuard {
     if let Some(g) = INSTALLED.get() {
+        g.declaration.get_or_init(|| fields.to_vec());
         return g.clone();
     }
     let t = &cfg.telemetry;
     let mut guard = TelemetryGuard::default();
+    guard.declaration.get_or_init(|| fields.to_vec());
     let mut otel_layer = None;
     if let Some(endpoint) = &t.otlp.endpoint {
         use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
@@ -130,15 +145,8 @@ pub(crate) fn init(cfg: &FrameworkConfig, app_name: &str) -> TelemetryGuard {
             span_builder = span_builder.with_http_client(client);
         }
         if let Ok(exp) = span_builder.build() {
-            let bsp = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exp)
-                .with_batch_config(
-                    opentelemetry_sdk::trace::BatchConfigBuilder::default()
-                        .with_scheduled_delay(Duration::from_millis(500))
-                        .with_max_queue_size(t.queue.max_spans as usize)
-                        .with_max_export_batch_size((t.queue.max_spans as usize / 4).max(1))
-                        .build(),
-                )
-                .build();
+            let capacity = t.queue.max_spans as usize;
+            let bsp = queue::CountedBatch::new(exp, capacity, guard.dropped.clone());
             let resource = opentelemetry_sdk::Resource::builder().with_service_name(app_name.to_string()).build();
             let provider = SdkTracerProvider::builder().with_span_processor(bsp).with_resource(resource).build();
             otel_layer = Some(tracing_opentelemetry::layer().with_tracer(provider.tracer("emcp")));
@@ -159,14 +167,14 @@ pub(crate) fn init(cfg: &FrameworkConfig, app_name: &str) -> TelemetryGuard {
             guard.meter = Some(SdkMeterProvider::builder().with_reader(reader).build());
         }
     }
-    let registry = tracing_subscriber::registry().with(filter(&t.log.level)).with(otel_layer);
+    let registry = tracing_subscriber::registry().with(filter(&t.log.level));
+    let declaration = guard.declaration.clone();
+    let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     let ok = if t.log.format == "json" {
-        registry
-            .with(tracing_subscriber::fmt::layer().json().with_current_span(false).with_span_list(true).with_writer(std::io::stderr))
-            .try_init()
-            .is_ok()
+        let fmt = fmt.json().with_current_span(false).with_span_list(true);
+        registry.with(ApplicationFields { declaration, inner: fmt.and_then(otel_layer) }).try_init().is_ok()
     } else {
-        registry.with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr)).try_init().is_ok()
+        registry.with(ApplicationFields { declaration, inner: fmt.and_then(otel_layer) }).try_init().is_ok()
     };
     if ok {
         let _ = INSTALLED.set(guard.clone());
