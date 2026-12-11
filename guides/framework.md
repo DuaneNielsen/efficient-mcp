@@ -2,22 +2,7 @@
 
 ## What the framework gives an application
 
-| area | entry points |
-|---|---|
-| handlers over REST and MCP | `Handler`, `AppBuilder::{tool, tool_with_rest, handler, mcp_only, rest_only, internal}` |
-| composition | `ctx.call::<H>(input)` (in memory, no HTTP, no JSON) |
-| context | `RequestContext {session, request_id, correlation_id, trace, metadata, protocol}` |
-| errors | `AppError::{not_found, invalid_input, conflict, unavailable, domain, internal}`, `ErrorCode::new` |
-| store | `ctx.store().get/query/links/transaction`, `Tx::{put, delete, link, unlink, get, query, session_put}` |
-| sessions | `ctx.sessions().get/put/delete/keys`, `ctx.require_session()` |
-| commit hooks | `CommitHook`, `ChangeSet`, `Change`, `HookContext`, `AppBuilder::on_commit` |
-| subscriptions | `SubscriptionHandlers`, `ctx.notifier().emit(ctx, event)` |
-| webhooks | `ctx.webhooks().post(ctx, &WebhookTarget::new(url), &body)` |
-| long-running | `Completion::LongRunning`, `Handler::summarize`; `/_emcp/tasks/...`; MCP Tasks |
-| skills | `Skill`, served at `skill://<name>/SKILL.md` |
-| config | YAML + `<P>__SECTION__KEY` env; `config_schema::<C>()`, `ctx.app_config::<C>()` |
-| telemetry | `emcp::tracing` spans and events; `ctx.metrics().counter("app.x")` |
-| lifecycle | `AppLifecycle::{start, shutdown}`, `StartContext` |
+See the [area-by-area developer and test guides](../README.md#what-the-framework-gives-an-application).
 
 ## Notes on the API
 

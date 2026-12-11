@@ -33,14 +33,28 @@ Add the framework to your application's Cargo manifest:
 emcp = { git = "https://github.com/DuaneNielsen/efficient-mcp", branch = "main" }
 ```
 
-Start with the [developer guide](guides/DEVELOPER.md) for a minimal application. The [framework reference](guides/framework.md) covers the handler registry, typed composition, sessions, and background tasks.
+Start with [a minimal application](guides/DEVELOPER.md#2-a-minimal-application), then use the guides below as you add features.
 
-| To work with | Read |
-| --- | --- |
-| SQLite and PostgreSQL, migrations, and transactions | [Application databases](guides/database.md) |
-| Authentication, permissions, and API tokens | [Authentication](guides/auth.md) |
-| REST and MCP integration tests | [Testing guide](guides/TESTER.md) |
-| Running two instances during a rollout | [Blue-green deployment](guides/blue-green.md) |
+## What the framework gives an application
+
+| Area | Entry points | Test guide |
+| --- | --- | --- |
+| [handlers over REST and MCP](guides/DEVELOPER.md#3-handlers) | `Handler`, `AppBuilder::{tool, tool_with_rest, handler, mcp_only, rest_only, internal}` | [One case, three ways](guides/TESTER.md#5-one-case-three-ways) |
+| [composition](guides/DEVELOPER.md#3-handlers) | `ctx.call::<H>(input)` (in memory, no HTTP, no JSON) | [One case, three ways](guides/TESTER.md#5-one-case-three-ways) |
+| [context](guides/DEVELOPER.md#4-request-context-and-sessions) | `RequestContext {session, request_id, correlation_id, trace, metadata, protocol}` | [One case, three ways](guides/TESTER.md#5-one-case-three-ways) |
+| [errors](guides/DEVELOPER.md#3-handlers) | `AppError::{not_found, invalid_input, conflict, unavailable, domain, internal}`, `ErrorCode::new` | [One case, three ways](guides/TESTER.md#5-one-case-three-ways) |
+| [store](guides/DEVELOPER.md#5-document-store) | `ctx.store().get/query/links/transaction`, `Tx::{put, delete, link, unlink, get, query, session_put}` | [Store behaviour](guides/TESTER.md#6-store-behaviour) |
+| [sessions](guides/DEVELOPER.md#4-request-context-and-sessions) | `ctx.sessions().get/put/delete/keys`, `ctx.require_session()` | [Sessions and restart](guides/TESTER.md#7-sessions-and-restart) |
+| [commit hooks](guides/DEVELOPER.md#6-commit-hooks-subscriptions-webhooks) | `CommitHook`, `ChangeSet`, `Change`, `HookContext`, `AppBuilder::on_commit` | [Hooks, subscriptions, webhooks](guides/TESTER.md#8-hooks-subscriptions-webhooks) |
+| [subscriptions](guides/DEVELOPER.md#6-commit-hooks-subscriptions-webhooks) | `SubscriptionHandlers`, `ctx.notifier().emit(ctx, event)` | [Hooks, subscriptions, webhooks](guides/TESTER.md#8-hooks-subscriptions-webhooks) |
+| [webhooks](guides/DEVELOPER.md#6-commit-hooks-subscriptions-webhooks) | `ctx.webhooks().post(ctx, &WebhookTarget::new(url), &body)` | [Hooks, subscriptions, webhooks](guides/TESTER.md#8-hooks-subscriptions-webhooks) |
+| [long-running](guides/DEVELOPER.md#7-long-running-handlers) | `Completion::LongRunning`, `Handler::summarize`; `/_emcp/tasks/...`; MCP Tasks | [Long-running handlers and skills](guides/TESTER.md#9-long-running-handlers-and-skills) |
+| [skills](guides/DEVELOPER.md#8-skills) | `Skill`, served at `skill://<name>/SKILL.md` | [Long-running handlers and skills](guides/TESTER.md#9-long-running-handlers-and-skills) |
+| [config](guides/DEVELOPER.md#9-configuration-and-lifecycle) | YAML + `<P>__SECTION__KEY` env; `config_schema::<C>()`, `ctx.app_config::<C>()` | [Servers and databases](guides/TESTER.md#2-servers-and-databases) |
+| [telemetry](guides/DEVELOPER.md#10-telemetry) | `emcp::tracing` spans and events; `ctx.metrics().counter("app.x")` | [Telemetry](guides/TESTER.md#11-telemetry) |
+| [lifecycle](guides/DEVELOPER.md#9-configuration-and-lifecycle) | `AppLifecycle::{start, shutdown}`, `StartContext` | [Servers and databases](guides/TESTER.md#2-servers-and-databases) |
+
+For deployment, see [application databases](guides/database.md), [authentication](guides/auth.md), and [blue-green deployment](guides/blue-green.md). The [framework reference](guides/framework.md) covers API behavior and known limitations.
 
 ## Build and test
 
