@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Select stable Rust
+        run: rustup override set stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Prepare PostgreSQL fixture
+        run: podman pull docker.io/library/postgres:17
+      - name: Build workspace
+        run: cargo build --workspace --locked
+      - name: Test workspace on SQLite and PostgreSQL
+        run: cargo nextest run --workspace --locked --profile ci --test-threads 2
