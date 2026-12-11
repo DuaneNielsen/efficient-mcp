@@ -7,15 +7,15 @@ use opentelemetry_sdk::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicU64, Ordering::Relaxed},
 };
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 #[derive(Debug)]
 pub(super) struct CountedBatch {
     inner: BatchSpanProcessor,
-    pending: Arc<AtomicUsize>,
-    capacity: usize,
+    slots: Arc<Semaphore>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -25,10 +25,10 @@ impl CountedBatch {
         capacity: usize,
         dropped: Arc<AtomicU64>,
     ) -> Self {
-        let pending = Arc::new(AtomicUsize::new(0));
+        let slots = Arc::new(Semaphore::new(capacity));
         let exporter = Dequeued {
             inner: exporter,
-            pending: pending.clone(),
+            slots: slots.clone(),
         };
         let config = BatchConfigBuilder::default()
             .with_scheduled_delay(Duration::from_millis(500))
@@ -39,8 +39,7 @@ impl CountedBatch {
             inner: BatchSpanProcessor::builder(exporter)
                 .with_batch_config(config)
                 .build(),
-            pending,
-            capacity,
+            slots,
             dropped,
         }
     }
@@ -52,14 +51,12 @@ impl SpanProcessor for CountedBatch {
     }
 
     fn on_end(&self, span: SpanData) {
-        if self
-            .pending
-            .fetch_update(Relaxed, Relaxed, |n| (n < self.capacity).then_some(n + 1))
-            .is_err()
-        {
+        let Ok(slot) = self.slots.try_acquire() else {
             self.dropped.fetch_add(1, Relaxed);
             return;
-        }
+        };
+        // The exporter returns this permit after removing the span from the queue.
+        slot.forget();
         self.inner.on_end(span);
     }
 
@@ -77,13 +74,13 @@ impl SpanProcessor for CountedBatch {
 #[derive(Debug)]
 struct Dequeued<E> {
     inner: E,
-    pending: Arc<AtomicUsize>,
+    slots: Arc<Semaphore>,
 }
 
 impl<E: SpanExporter> SpanExporter for Dequeued<E> {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         // These spans have left the queue even if the collector later rejects the batch.
-        self.pending.fetch_sub(batch.len(), Relaxed);
+        self.slots.add_permits(batch.len());
         self.inner.export(batch).await
     }
 
@@ -103,7 +100,7 @@ mod tests {
     use super::*;
     use opentelemetry::trace::{Tracer, TracerProvider};
     use opentelemetry_sdk::trace::SdkTracerProvider;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
 
     #[derive(Debug)]
     struct PausedExporter {
