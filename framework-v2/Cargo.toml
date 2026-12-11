@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["emcp-db", "emcp", "emcp-ids", "emcp-testkit", "emcp-tests", "examples/parts-catalog"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+emcp-db = { path = "emcp-db" }
+emcp = { path = "emcp" }
+emcp-ids = { path = "emcp-ids" }
+emcp-testkit = { path = "emcp-testkit" }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
+axum = "=0.8.9"
+rmcp = { version = "=3.6.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws_lc_rs"] }
+jsonschema = { version = "=0.60.2", default-features = false }
+schemars = "=1.2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "=0.10.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "registry"] }
+tracing-opentelemetry = "0.34"
+opentelemetry = "=0.33.1"
+opentelemetry_sdk = { version = "=0.33.1", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "blocking"] }
+http = "1"
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+sha2 = "0.10"
+hex = "0.4"
+tokio-util = "0.7"
+futures = "0.3"
+tempfile = "3"

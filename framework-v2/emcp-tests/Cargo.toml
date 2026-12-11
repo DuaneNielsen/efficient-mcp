@@ -1,0 +1,27 @@
+[package]
+name = "emcp-tests"
+description = "Framework-level tests of emcp, using minimal throwaway applications."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+emcp-ids.workspace = true
+emcp.workspace = true
+emcp-testkit.workspace = true
+opentelemetry.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+futures = "0.3"
+jsonwebtoken.workspace = true
+aws-lc-rs = "1"
+base64 = "0.22"
+rusqlite.workspace = true

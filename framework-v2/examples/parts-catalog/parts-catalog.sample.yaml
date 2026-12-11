@@ -1,0 +1,27 @@
+# Copy to parts-catalog.yaml to configure the example.
+storage:
+  backend: sqlite
+  # For PostgreSQL, set backend to postgres and supply the connection URL
+  # through PARTS_CATALOG__STORAGE__URL in both colours.
+# auth:
+#   enabled: true
+#   mode: optional  # Open reads, require a token for flagged writes. Default: required.
+#   default_user: local
+#   provider: workos
+#   authkit_domain: YOUR-ENV.authkit.app
+#   # audience defaults to resource, or accepts a list of URLs
+#   resource: "https://catalog.example.com/mcp"
+#   scopes_supported: []
+#   required_scopes: []
+#   protect: ["mcp", "rest"]
+#   api_tokens:
+#     enabled: true
+#     default_lifetime: 86400  # seconds
+#     max_lifetime: 2592000
+# Reverse proxy: auth.resource supplies the public MCP endpoint by default.
+# Configure either list independently when the proxy or browser uses another name.
+# Empty lists retain the loopback and resource defaults.
+# server:
+#   mcp:
+#     allowed_hosts: ["catalog.example.com:443", "catalog.example.com"]
+#     allowed_origins: ["https://console.example.com"]

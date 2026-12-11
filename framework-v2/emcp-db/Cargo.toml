@@ -1,0 +1,23 @@
+[package]
+name = "emcp-db"
+description = "Portable database access for framework-v2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sqlparser = { version = "=0.59.0", default-features = false, features = ["std"] }
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+native-tls = "0.2"
+postgres-native-tls = "0.5"
+deadpool-postgres = "0.14.1"
+tokio.workspace = true
+tokio-postgres = "0.7"
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

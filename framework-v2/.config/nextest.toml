@@ -1,0 +1,20 @@
+experimental = ["setup-scripts"]
+# Plain `cargo test` is refused by emcp-testkit (one process per test); nextest is the runner.
+[profile.ci]
+fail-fast = false
+[profile.ci.junit]
+path = "junit.xml"
+
+[scripts.setup.postgres]
+command = 'python3 tools/postgres-fixture.py'
+
+[[profile.ci.scripts]]
+filter = 'test(postgres)'
+setup = 'postgres'
+
+[test-groups.postgres]
+max-threads = 4
+
+[[profile.ci.overrides]]
+filter = 'test(postgres)'
+test-group = 'postgres'

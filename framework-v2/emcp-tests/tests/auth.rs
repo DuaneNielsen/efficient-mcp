@@ -1,0 +1,680 @@
+//! Both HTTP transports use a disposable signing key and a loopback discovery server.
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+};
+use axum::{Json, Router, routing::get};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use emcp::*;
+use emcp_testkit::{TestConfig, TestServer};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, get_current_timestamp};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+const RESOURCE: &str = "https://catalog.example";
+const META: &str = "/.well-known/oauth-protected-resource";
+const CHALLENGE: &str =
+    "Bearer resource_metadata=\"https://catalog.example/.well-known/oauth-protected-resource\"";
+
+struct Identify;
+impl Handler for Identify {
+    type Input = Value;
+    type Output = Value;
+    const NAME: &'static str = "identify";
+    const DESCRIPTION: &'static str = "Return verified identity";
+    const SESSION: SessionUse = SessionUse::None;
+    async fn call(&self, ctx: &RequestContext, _: Value) -> AppResult<Value> {
+        let p = ctx.principal();
+        Ok(json!({"identity":[p.subject, p.issuer, p.scopes, p.claims["custom"], p.authenticated]}))
+    }
+}
+
+struct Write;
+impl Handler for Write {
+    type Input = Value;
+    type Output = Value;
+    const NAME: &'static str = "write";
+    const DESCRIPTION: &'static str = "Return the writer's identity";
+    const SESSION: SessionUse = SessionUse::None;
+    const REQUIRES_AUTH: bool = true;
+    async fn call(&self, ctx: &RequestContext, _: Value) -> AppResult<Value> {
+        Ok(json!({"writer": ctx.principal().subject, "authenticated": ctx.principal().authenticated}))
+    }
+}
+
+struct Job;
+impl Handler for Job {
+    type Input = Value;
+    type Output = Value;
+    const NAME: &'static str = "job";
+    const DESCRIPTION: &'static str = "Record the calling subject";
+    const COMPLETION: Completion = Completion::LongRunning;
+    const SESSION: SessionUse = SessionUse::None;
+    async fn call(&self, ctx: &RequestContext, _: Value) -> AppResult<Value> {
+        Ok(json!({"key":ctx.user_key("doc")}))
+    }
+}
+
+fn app() -> App {
+    AppBuilder::new(AppIdentity {
+        name: "test",
+        version: "1",
+        env_prefix: "T",
+        config_file: "test.yaml",
+        data_dir: "./data",
+    })
+    .handler(Identify)
+    .handler(Job)
+    .tool_with_rest(Write, axum::http::Method::PUT, "/records/{id}")
+    .http_router(|ctx| {
+        Router::new().route(
+            "/custom",
+            get(move || async move { Json(json!(ctx.context().principal().subject)) }),
+        )
+    })
+    .authorizer(|p, c| {
+        if let Some(token) = &p.api_token {
+            if token.label != "runner" || token.id.is_empty() || !matches!(c.name,"identify"|"write"|"list_api_tokens") {
+                return AuthDecision::DenyWithCode {
+                    code: ErrorCode::new("RUNNER_TOKEN_FORBIDDEN"),
+                    message: "runner tool policy".into(),
+                    details: Some(json!({"tool":c.name})),
+                };
+            }
+        }
+        assert!(p.has_scope("read") || p.authenticated);
+        if c.input["deny"] == true {
+            AuthDecision::Deny("read only".into())
+        } else {
+            AuthDecision::Allow
+        }
+    })
+    .build()
+    .unwrap()
+}
+
+struct Issuer {
+    url: String,
+    key: EncodingKey,
+    public: Vec<u8>,
+    reads: Arc<AtomicUsize>,
+}
+impl Issuer {
+    async fn start() -> Self {
+        let pair =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+                .unwrap();
+        let key = EncodingKey::from_ec_der(pair.as_ref());
+        let public = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pair.as_ref())
+            .unwrap()
+            .public_key()
+            .as_ref()
+            .to_vec();
+        let jwks = json!({"keys":[{"kid":"test","kty":"EC","alg":"ES256","crv":"P-256","use":"sig",
+            "x": B64.encode(&public[1..33]), "y": B64.encode(&public[33..])}]});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let doc = json!({"issuer":url, "jwks_uri":format!("{url}/jwks.json")});
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let routes = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || async move { Json(doc) }),
+            )
+            .route(
+                "/jwks.json",
+                get(move || async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Json(jwks)
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, routes).await.unwrap();
+        });
+        Self {
+            url,
+            key,
+            public,
+            reads,
+        }
+    }
+    fn claims(&self) -> Value {
+        json!({"iss":self.url, "sub":"alice", "aud":["other",RESOURCE], "exp":get_current_timestamp()+600, "scope":"read write", "custom":42})
+    }
+    fn sign(&self, kid: &str, claims: &Value) -> String {
+        let mut h = Header::new(Algorithm::ES256);
+        h.kid = Some(kid.into());
+        encode(&h, claims, &self.key).unwrap()
+    }
+    async fn server(&self, extra: &str) -> TestServer {
+        TestServer::start(app(),TestConfig::default().yaml(&format!("auth:\n  enabled: true\n  issuer: {}\n  audience: {RESOURCE}\n  resource: {RESOURCE}\n  scopes_supported: [read, write]\n{extra}",self.url))).await
+    }
+}
+
+async fn identify(s: &TestServer, token: &str, input: Value) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{}/v1/identify", s.base_url))
+        .bearer_auth(token)
+        .json(&input)
+        .send()
+        .await
+        .unwrap()
+}
+
+emcp_testkit::backend_cases!(disabled_and_unprotected_requests_use_local_user);
+async fn disabled_and_unprotected_requests_use_local_user() {
+    let s = TestServer::start(app(), TestConfig::default().yaml("auth: {default_user: developer}")).await;
+    assert_eq!(s.rest().get(META, None).await.0, 404);
+    assert_eq!(s.rest().get("/_emcp/health", None).await.0, 200);
+    assert_eq!(
+        s.rest()
+            .post("/v1/identify", &json!({}), None)
+            .await,
+        (200, json!({"identity":["developer","",[],null,false]}))
+    );
+    let call = s
+        .mcp(None)
+        .await
+        .call("identify", json!({}), Default::default())
+        .await;
+    assert_eq!(call["structuredContent"], json!({"identity":["developer","",[],null,false]}));
+    assert_eq!(s.rest().get("/custom", None).await, (200, json!("developer")));
+    assert_eq!(s.rest().post("/v1/identify", &json!({"deny":true}), None).await.0, 403);
+    s.stop().await;
+    let issuer = Issuer::start().await;
+    let s = issuer.server("  protect: [rest]").await;
+    let call = s
+        .mcp(None)
+        .await
+        .call("identify", json!({}), Default::default())
+        .await;
+    assert_eq!(call["structuredContent"], json!({"identity":["local","",[],null,false]}));
+    assert_eq!(s.rest().get("/custom", None).await.0, 401);
+    s.stop().await;
+}
+
+emcp_testkit::backend_cases!(public_metadata_health_and_missing_token_challenge);
+async fn public_metadata_health_and_missing_token_challenge() {
+    let issuer = Issuer::start().await;
+    let s = issuer.server("").await;
+    for path in [META, &format!("{META}/mcp")] {
+        assert_eq!(
+            s.rest().get(path, None).await,
+            (
+                200,
+                json!({"resource":RESOURCE,"authorization_servers":[issuer.url],"scopes_supported":["read","write"],"bearer_methods_supported":["header"]})
+            )
+        );
+    }
+    assert_eq!(s.rest().get("/_emcp/health", None).await.0, 200);
+    for path in ["/mcp", "/v1/identify", "/custom"] {
+        let r = reqwest::Client::new()
+            .get(format!("{}{path}", s.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+        assert_eq!(r.headers()["www-authenticate"], CHALLENGE);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "UNAUTHORIZED"
+        );
+    }
+    assert_eq!(issuer.reads.load(Ordering::SeqCst), 0);
+    s.stop().await;
+}
+
+emcp_testkit::backend_cases!(invalid_tokens_are_rejected_and_rotation_checks_are_bounded);
+async fn invalid_tokens_are_rejected_and_rotation_checks_are_bounded() {
+    let issuer = Issuer::start().await;
+    let s = issuer.server("").await;
+    let claims = issuer.claims();
+    let mut invalid = Vec::new();
+    for (field, value) in [
+        ("exp", json!(get_current_timestamp() - 120)),
+        ("nbf", json!(get_current_timestamp() + 120)),
+        ("iss", json!("other")),
+        ("aud", json!("wrong")),
+    ] {
+        let mut changed = claims.clone();
+        changed[field] = value;
+        invalid.push(issuer.sign("test", &changed));
+    }
+    invalid.push(Issuer::start().await.sign("test", &claims));
+    invalid.push(format!(
+        "{}.{}.",
+        B64.encode(br#"{"alg":"none","kid":"test"}"#),
+        B64.encode(claims.to_string())
+    ));
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some("test".into());
+    invalid.push(encode(&header, &claims, &EncodingKey::from_secret(&issuer.public)).unwrap());
+    for token in invalid {
+        let r = identify(&s, &token, json!({})).await;
+        assert_eq!(r.status(), 401);
+        assert_eq!(
+            r.headers()["www-authenticate"],
+            format!("{CHALLENGE}, error=\"invalid_token\"")
+        );
+        let body = r.json::<Value>().await.unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_TOKEN");
+        assert!(!body.to_string().contains(&token));
+    }
+    assert_eq!(issuer.reads.load(Ordering::SeqCst), 1);
+    for kid in ["unknown", "another"] {
+        assert_eq!(
+            identify(&s, &issuer.sign(kid, &claims), json!({}))
+                .await
+                .status(),
+            401
+        );
+        assert_eq!(issuer.reads.load(Ordering::SeqCst), 2);
+    }
+    s.stop().await;
+}
+
+emcp_testkit::backend_cases!(verified_claims_and_application_policy_reach_both_transports);
+async fn verified_claims_and_application_policy_reach_both_transports() {
+    let issuer = Issuer::start().await;
+    let telemetry = emcp_testkit::TestTelemetry::install().expect("fresh test process");
+    let s = issuer.server("  required_scopes: [read]").await;
+    let mut claims = issuer.claims();
+    let expected = json!({"identity":["alice",issuer.url,["read","write"],42,true]});
+    let token = issuer.sign("test", &claims);
+    assert_eq!(
+        identify(&s, &token, json!({}))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap(),
+        expected
+    );
+    let m = s
+        .mcp_with_headers(&[("authorization", &format!("Bearer {token}"))])
+        .await;
+    let call = m.call("identify", json!({}), Default::default()).await;
+    assert_eq!(call["structuredContent"], expected);
+    let call = m
+        .call("identify", json!({"deny":true}), Default::default())
+        .await;
+    assert_eq!(call["isError"], true);
+    assert_eq!(call["structuredContent"]["error"]["message"], "read only");
+    assert_eq!(call["structuredContent"]["error"]["code"], "FORBIDDEN");
+    assert_eq!(
+        identify(&s, &token, json!({"deny":true})).await.status(),
+        403
+    );
+    assert_eq!(
+        s.rest()
+            .call(
+                "GET",
+                "/custom",
+                None,
+                &[("authorization", &format!("Bearer {token}"))]
+            )
+            .await,
+        (200, json!("alice"))
+    );
+    claims.as_object_mut().unwrap().remove("scope");
+    claims["scp"] = json!(["read", "write"]);
+    assert_eq!(
+        identify(&s, &issuer.sign("test", &claims), json!({}))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap(),
+        expected
+    );
+    claims["scp"] = json!(["write"]);
+    let r = identify(&s, &issuer.sign("test", &claims), json!({})).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.headers()["www-authenticate"],
+        format!("{CHALLENGE}, scope=\"read\", error=\"insufficient_scope\"")
+    );
+    s.stop().await;
+    let spans = telemetry.spans();
+    for proto in ["rest", "mcp"] {
+        assert!(
+            spans
+                .iter()
+                .any(|(name, attrs, _, _)| name == "emcp.request"
+                    && attrs.get("protocol").map(String::as_str) == Some(proto)
+                    && attrs.get("subject").map(String::as_str) == Some("alice"))
+        );
+    }
+    assert!(!telemetry.log_text().contains(&token));
+    assert!(!format!("{spans:?}").contains(&token));
+}
+
+emcp_testkit::backend_cases!(cold_unknown_key_shares_its_refresh_with_following_misses);
+async fn cold_unknown_key_shares_its_refresh_with_following_misses() {
+    let issuer = Issuer::start().await;
+    let s = issuer.server("").await;
+    let claims = issuer.claims();
+    for kid in ["unknown", "another"] {
+        assert_eq!(
+            identify(&s, &issuer.sign(kid, &claims), json!({}))
+                .await
+                .status(),
+            401
+        );
+        assert_eq!(issuer.reads.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(
+        identify(&s, &issuer.sign("test", &claims), json!({}))
+            .await
+            .status(),
+        200
+    );
+    s.stop().await;
+}
+
+emcp_testkit::backend_cases!(authenticated_tickets_and_events_across_stateless_processes);
+async fn authenticated_tickets_and_events_across_stateless_processes() {
+    let issuer = Issuer::start().await;
+    let cfg = TestConfig::default().yaml(&format!(
+        "server: {{mcp: {{session_mode: stateless}}}}\nauth: {{enabled: true, issuer: {}, audience: [blue, {RESOURCE}]}}", issuer.url));
+    let a = TestServer::start(app(), cfg.clone()).await;
+    let b = TestServer::try_start_with_db(app(), a.db(), cfg).await.unwrap();
+    let claims = issuer.claims();
+    let alice = format!("Bearer {}", issuer.sign("test", &claims));
+    let mut claims = claims;
+    claims["sub"] = json!("bob");
+    let bob = format!("Bearer {}", issuer.sign("test", &claims));
+    let alice = [("authorization", alice.as_str())];
+    let bob = [("authorization", bob.as_str())];
+    let (status, job) = a.rest().call("POST", "/v1/job", Some(&json!({})), &alice).await;
+    assert_eq!(status, 202);
+    let ticket = job["ticket"].as_str().unwrap();
+    let path = format!("/_emcp/tasks/{ticket}");
+    a.db().with_store_sql(|db| {
+        let sql = if db.postgres() {"SELECT owner_subject FROM emcp_tasks WHERE ticket=$1"} else {"SELECT owner_subject FROM emcp_tasks WHERE ticket=?1"};
+        let owner=db.query(sql,&[ticket.into()]).unwrap()[0].get::<String>(0).unwrap();
+        assert_eq!(owner,"alice");
+        db.execute("INSERT INTO emcp_tasks(ticket,state,created_ms,updated_ms,owner) VALUES ('legacy','completed',0,0,'old-process')",&[]).unwrap();
+    });
+    for server in [&b, &a] {
+        let m = server.mcp_with_headers(&alice).await;
+        assert!(m.mcp_session_id().is_none());
+        assert_eq!(m.call("identify", json!({}), Default::default()).await["structuredContent"]["identity"][0], "alice");
+        let result = server.rest().call("GET", &format!("{path}/result?wait_ms=2000"), None, &alice).await;
+        assert_eq!(result.0, 200, "{result:?}");
+        assert_eq!(result.1["result"]["output"]["key"], "user:5:alice:doc");
+        assert_eq!(server.rest().call("GET", "/_emcp/tasks/legacy", None, &bob).await.0, 200);
+        for (method, suffix) in [("GET",""),("DELETE",""),("GET","/result")] {
+            let (status, err) = server.rest().call(method, &format!("{path}{suffix}"), None, &bob).await;
+            assert_eq!(status, 404);
+            assert_eq!(err["error"]["message"], "unknown or expired task ticket");
+        }
+        let other = server.mcp_with_headers(&bob).await;
+        assert_eq!(other.task_get(ticket).await["jsonrpc_error"], other.task_get("absent").await["jsonrpc_error"]);
+        assert_eq!(other.task_cancel(ticket).await["error"], other.task_cancel("absent").await["error"]);
+    }
+    let events = a.context().events();
+    events.publish_to("bob", "private", "", json!(0)).await.unwrap();
+    events.publish_to("alice", "addressed", "", json!(1)).await.unwrap();
+    let mut stream = reqwest::Client::new().get(format!("{}/_emcp/events", b.base_url))
+        .header("authorization", alice[0].1).header("last-event-id", "0").send().await.unwrap();
+    assert_eq!(stream.status(), 200);
+    events.publish_to("bob", "private", "", json!(2)).await.unwrap();
+    events.publish("global", "", json!(3)).await.unwrap();
+    let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut text = String::new();
+        while !text.contains("event: global") {
+            text.push_str(&String::from_utf8(stream.chunk().await.unwrap().unwrap().to_vec()).unwrap());
+        }
+        text
+    }).await.unwrap();
+    assert!(received.contains("event: addressed") && !received.contains("event: private"), "{received}");
+}
+
+#[test]
+fn provider_preset_preserves_explicit_settings_and_rejects_invalid_config() {
+    let resolve = |yaml: &str| emcp::resolve_config(&app(), &ConfigSource {
+        base_yaml: Some(yaml.into()), ..Default::default()
+    });
+    let preset = resolve("auth: {enabled: true, provider: workos, authkit_domain: example.authkit.app, resource: 'https://catalog.example/mcp'}").unwrap();
+    assert_eq!(preset.framework.auth.issuer, "https://example.authkit.app");
+    assert_eq!(preset.framework.auth.audience, ["https://catalog.example/mcp"]);
+    let explicit = resolve("auth: {enabled: true, provider: workos, issuer: 'https://other', audience: [blue, green], jwks_url: 'https://other/keys'}").unwrap();
+    assert_eq!(explicit.framework.auth.issuer, "https://other");
+    assert_eq!(explicit.framework.auth.audience, ["blue", "green"]);
+    for (yaml, field) in [
+        ("auth: {provider: unknown}", "auth.provider"),
+        ("auth: {enabled: true, provider: workos, authkit_domain: 'bad/path'}", "auth.authkit_domain"),
+        ("auth: {default_user: ' '}", "auth.default_user"),
+        ("auth: {enabled: true, issuer: 'https://example', audience: [' ']}", "auth.audience"),
+        ("auth: {enabled: true, issuer: 'https://example', algorithms: [HS256]}", "auth.algorithms"),
+    ] {
+        let errors = resolve(yaml).err().expect("invalid config");
+        assert!(errors.iter().any(|e| e.to_string().contains(field)), "{errors:?}");
+    }
+}
+
+emcp_testkit::backend_cases!(implicit_audience_matches_the_advertised_request_origin);
+async fn implicit_audience_matches_the_advertised_request_origin() {
+    let issuer = Issuer::start().await;
+    let config = TestConfig::default().yaml(&format!("auth: {{enabled: true, issuer: {}}}", issuer.url));
+    let s = TestServer::start(app(), config).await;
+    assert_eq!(s.rest().get(META, None).await.1["resource"], s.base_url);
+    let mut claims = issuer.claims();
+    assert_eq!(identify(&s, &issuer.sign("test", &claims), json!({})).await.status(), 401);
+    claims["aud"] = json!(s.base_url);
+    assert_eq!(identify(&s, &issuer.sign("test", &claims), json!({})).await.status(), 200);
+}
+
+emcp_testkit::backend_cases!(optional_auth_challenges_only_protected_calls_and_verifies_every_token);
+async fn optional_auth_challenges_only_protected_calls_and_verifies_every_token() {
+    let issuer = Issuer::start().await;
+    let s = issuer.server("  mode: optional\n  required_scopes: [read]").await;
+    let http = reqwest::Client::new();
+    let url = |path: &str| format!("{}{path}", s.base_url);
+    let local = json!({"identity":["local","",[],null,false]});
+    assert_eq!(s.rest().post("/v1/identify", &json!({}), None).await, (200, local.clone()));
+    assert_eq!(s.rest().get("/custom", None).await, (200, json!("local")));
+    assert_eq!(s.rest().get(META, None).await.0, 200);
+    assert_eq!(http.get(url("/_emcp/events")).send().await.unwrap().status(), 200);
+
+    let m = s.mcp(None).await;
+    assert!(m.list_tools().await.iter().any(|tool| tool["name"] == "write"));
+    assert_eq!(m.call("identify", json!({}), Default::default()).await["structuredContent"], local);
+    let write_rpc = || http.post(url("/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", m.mcp_session_id().unwrap())
+        .header("mcp-protocol-version", "2025-11-25")
+        .json(&json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"write","arguments":{}}}));
+    for req in [http.put(url("/records/1")), write_rpc()] {
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), 401);
+        assert_eq!(r.headers()["www-authenticate"], format!("{CHALLENGE}, scope=\"read\""));
+        assert_eq!(r.json::<Value>().await.unwrap()["error"]["details"]["handler"], "write");
+    }
+    let mut claims = issuer.claims();
+    let token = issuer.sign("test", &claims);
+    let writer = json!({"writer":"alice","authenticated":true});
+    let r = write_rpc().bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    let data = text.lines().filter_map(|l| l.strip_prefix("data:")).last().unwrap_or(&text);
+    assert_eq!(serde_json::from_str::<Value>(data).unwrap()["result"]["structuredContent"], writer);
+    assert_eq!(write_rpc().send().await.unwrap().status(), 401);
+    let auth = format!("Bearer {token}");
+    assert_eq!(s.rest().call("PUT", "/records/1", None, &[("authorization", &auth)]).await, (200, writer));
+    assert_eq!(s.rest().call("PUT", "/records/1", Some(&json!({"deny":true})), &[("authorization", &auth)]).await.0, 403);
+    claims["scope"] = json!("write");
+    assert_eq!(identify(&s, &issuer.sign("test", &claims), json!({})).await.status(), 403);
+    for (field, value) in [("aud", json!("wrong")), ("exp", json!(get_current_timestamp() - 120))] {
+        let mut invalid = issuer.claims();
+        invalid[field] = value;
+        let r = identify(&s, &issuer.sign("test", &invalid), json!({})).await;
+        assert_eq!(r.status(), 401);
+        assert!(r.headers()["www-authenticate"].to_str().unwrap().contains("error=\"invalid_token\""));
+    }
+    assert_eq!(http.get(url("/custom")).header("authorization", "").send().await.unwrap().status(), 401);
+    s.stop().await;
+}
+
+emcp_testkit::backend_cases!(handler_flag_respects_auth_disabled_and_surface_selection);
+async fn handler_flag_respects_auth_disabled_and_surface_selection() {
+    let local = json!({"writer":"developer","authenticated":false});
+    let s = TestServer::start(app(), TestConfig::default().yaml("auth: {enabled: false, mode: optional, default_user: developer}")).await;
+    assert_eq!(s.rest().call("PUT", "/records/1", None, &[]).await, (200, local.clone()));
+    assert_eq!(s.mcp(None).await.call("write", json!({}), Default::default()).await["structuredContent"], local);
+    s.stop().await;
+
+    let issuer = Issuer::start().await;
+    let s = issuer.server("  mode: optional\n  protect: [rest]\n  default_user: developer").await;
+    assert_eq!(s.rest().call("PUT", "/records/1", None, &[]).await.0, 401);
+    assert_eq!(s.mcp(None).await.call("write", json!({}), Default::default()).await["structuredContent"], local);
+    s.stop().await;
+}
+
+emcp_testkit::backend_cases!(personal_access_tokens);
+async fn personal_access_tokens() {
+    let telemetry = emcp_testkit::TestTelemetry::install().unwrap();
+    let issuer = Issuer::start().await;
+    let cfg = TestConfig::default().yaml(&format!("auth: {{enabled: true, issuer: {}, audience: {RESOURCE}, mode: optional, api_tokens: {{enabled: true, max_lifetime: 600}}}}",issuer.url));
+    let a = TestServer::start(app(), cfg.clone()).await;
+    let b = TestServer::start_with_db(app(), a.db(), cfg).await;
+    let claims = issuer.claims();
+    let mut bclaims = claims.clone();
+    bclaims["sub"] = json!("bob");
+    let alice = format!("Bearer {}", issuer.sign("test", &claims));
+    let bob = format!("Bearer {}", issuer.sign("test", &bclaims));
+    let alice = [("authorization", alice.as_str())];
+    let bob = [("authorization", bob.as_str())];
+    let signed = a.mcp_with_headers(&alice).await;
+    let tools = signed.list_tools().await;
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "create_api_token" && t["description"].as_str().unwrap().contains("stored immediately"))
+    );
+    let minted = signed.call("create_api_token", json!({"label":"runner","expires_in":800}), Default::default()).await;
+    let t = &minted["structuredContent"];
+    assert_eq!(t.as_object().unwrap().len(), 5);
+    let token = t["token"].as_str().expect("MCP returns a flat token");
+    let id = t["id"].as_str().unwrap();
+    assert_eq!(t["scopes"], json!(["read", "write"]));
+    let bearer = format!("Bearer {token}");
+    let pat = [("authorization", bearer.as_str())];
+    let list = |server: &TestServer| server.rest();
+    let before = list(&a).call("POST", "/v1/list_api_tokens", Some(&json!({})), &alice).await.1;
+    let info = &before["tokens"][0];
+    assert_eq!(info["expires_at"].as_i64().unwrap() - info["created_at"].as_i64().unwrap(), 600);
+    assert!(info["last_used_at"].is_null());
+    let digest = a.db().with_store_sql(|db| {
+        let rows = db.query("SELECT * FROM emcp_api_tokens", &[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let secret = token.rsplit('_').next().unwrap();
+        for index in 0.. {
+            let Ok(value) = row.value(index) else { break };
+            if let db::Value::Text(text) = value {
+                assert!(!text.contains(secret), "persisted token plaintext");
+            }
+        }
+        row.get::<String>("secret_hash").unwrap()
+    });
+    assert_eq!(digest.len(), 64);
+    assert!(!digest.contains(token.rsplit('_').next().unwrap()));
+    assert!(!before.to_string().contains(token) && !before.to_string().contains(&digest));
+    assert!(!a.server().config().render().contains(token));
+    let result = b.rest().call("PUT", "/records/1", Some(&json!({})), &pat).await;
+    assert_eq!(result, (200, json!({"writer":"alice","authenticated":true})));
+    let m = b.mcp_with_headers(&pat).await;
+    assert_eq!(m.call("write", json!({}), Default::default()).await["structuredContent"]["writer"], "alice");
+    let denied = m.call("job", json!({}), Default::default()).await;
+    assert_eq!(denied["isError"], true);
+    let (status, body) = b.rest().call("POST", "/v1/job", Some(&json!({})), &pat).await;
+    assert_eq!(status, 403);
+    for error in [&denied["structuredContent"]["error"], &body["error"]] {
+        assert_eq!(error["code"], "RUNNER_TOKEN_FORBIDDEN");
+        assert_eq!(error["message"], "runner tool policy");
+        assert_eq!(error["details"], json!({"tool":"job"}));
+    }
+    let (_, job) = a.rest().call("POST", "/v1/job", Some(&json!({})), &alice).await;
+    let ticket = format!("/_emcp/tasks/{}", job["ticket"].as_str().unwrap());
+    assert_eq!(b.rest().call("GET", &ticket, None, &pat).await.0, 200);
+    let events = a.context().events();
+    events.publish_to("bob", "private-bob", "", json!(0)).await.unwrap();
+    events.publish_to("alice", "private-alice", "", json!(1)).await.unwrap();
+    let mut stream = reqwest::Client::new()
+        .get(format!("{}/_emcp/events", b.base_url))
+        .bearer_auth(token)
+        .header("last-event-id", "0")
+        .send()
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut body = String::new();
+        while !body.contains("private-alice") {
+            body.push_str(&String::from_utf8_lossy(&stream.chunk().await.unwrap().unwrap()));
+        }
+        body
+    })
+    .await
+    .unwrap();
+    assert!(!received.contains("private-bob"));
+    drop(stream);
+    let http = reqwest::Client::new();
+    for auth in [None, Some(bearer.as_str())] {
+        let mut request=http.post(&b.mcp_url).header("accept","application/json, text/event-stream")
+           .header("mcp-session-id",m.mcp_session_id().unwrap()).json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_api_token","arguments":{"label":"bad"}}}));
+        if let Some(auth) = auth {
+            request = request.header("authorization", auth);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 403);
+        assert!(response.text().await.unwrap().contains("user JWT"));
+    }
+    assert_eq!(b.rest().call("POST", "/v1/revoke_api_token", Some(&json!({"id":id})), &pat).await.0, 403);
+    assert_eq!(b.rest().call("POST", "/v1/revoke_api_token", Some(&json!({"id":id})), &bob).await.0, 404);
+    assert_eq!(b.rest().call("POST", "/v1/list_api_tokens", Some(&json!({})), &bob).await.1["tokens"], json!([]));
+    let list_used = || async {
+        a.rest().call("POST", "/v1/list_api_tokens", Some(&json!({})), &alice).await.1["tokens"][0]["last_used_at"].clone()
+    };
+    let used = list_used().await;
+    assert!(used.is_number());
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let statuses = futures::future::join_all((0..12).map(|_| identify(&b, token, json!({})))).await;
+    assert!(statuses.iter().all(|r| r.status() == 200));
+    assert_eq!(used, list_used().await);
+    let server = &a;
+    let create = |input| async move { server.rest().call("POST", "/v1/create_api_token", Some(&input), &alice).await };
+    assert_eq!(create(json!({"label":"runner","scopes":["admin"]})).await.0, 403);
+    let (_, limited) = create(json!({"label":"runner","scopes":["read"]})).await;
+    let limited = identify(&b, limited["token"].as_str().unwrap(), json!({})).await.json::<Value>().await.unwrap();
+    assert_eq!(limited["identity"][2], json!(["read"]));
+    let (_, expired) = create(json!({"label":"runner","expires_in":0})).await;
+    for invalid in [
+        expired["token"].as_str().unwrap(),
+        &format!("emcp_pat_{id}_{}", "0".repeat(64)),
+        &format!("emcp_pat_{}_{}", "0".repeat(24), "1".repeat(64)),
+        "emcp_pat_bad",
+    ] {
+        let response = identify(&b, invalid, json!({})).await;
+        assert_eq!(response.status(), 401);
+        assert!(response.headers()["www-authenticate"].to_str().unwrap().contains("invalid_token"));
+    }
+    assert_eq!(a.rest().call("POST", "/v1/revoke_api_token", Some(&json!({"id":id})), &alice).await.0, 200);
+    assert_eq!(identify(&b, token, json!({})).await.status(), 401);
+    let traces = format!("{:?} {:?}", telemetry.spans(), telemetry.logs());
+    assert!(!traces.contains(token) && !traces.contains(token.rsplit('_').next().unwrap()));
+    let disabled = issuer.server("  mode: optional").await;
+    assert_eq!(identify(&disabled, token, json!({})).await.status(), 401);
+    assert!(!disabled.mcp(None).await.list_tools().await.iter().any(|t| t["name"] == "create_api_token"));
+    assert!(!disabled.server().config().render().contains("auth.api_tokens"));
+    disabled.stop().await;
+    let local = TestServer::start(app(), TestConfig::default().yaml("auth: {api_tokens: {enabled: true}}")).await;
+    let (status, body) = local.rest().post("/v1/create_api_token", &json!({"label":"runner"}), None).await;
+    assert_eq!(status, 403);
+    assert!(body["error"]["message"].as_str().unwrap().contains("user JWT"));
+    local.stop().await;
+    b.stop().await;
+    a.stop().await;
+}

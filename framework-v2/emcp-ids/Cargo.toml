@@ -1,0 +1,14 @@
+[package]
+name = "emcp-ids"
+description = "Share-safe id allocation and create-time collision guard over a portable transaction (no emcp Store types)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+emcp-db.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
