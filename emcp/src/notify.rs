@@ -1,7 +1,7 @@
 //! The subscription hook point and outbound webhooks.
 //!
 //! The framework keeps no subscriber registry, cursor, acknowledgement or replay state. The
-//! application's `SubscriptionHandlers` own all of that.
+//! application owns all of that.
 //!
 //! Memory: the notifier holds one `Arc` to the registered deliver function for the process
 //! lifetime. Webhooks share one HTTP client; at most `webhooks.max_in_flight` request bodies are
@@ -38,26 +38,26 @@ pub trait SubscriptionHandlers: Send + Sync + 'static {
     fn deliver(&self, ctx: &RequestContext, event: Self::Event) -> impl Future<Output = AppResult<()>> + Send;
 }
 
-pub(crate) trait ErasedDeliver: Send + Sync {
-    fn deliver(&self, ctx: RequestContext, event: Box<dyn Any + Send>) -> BoxFuture<'static, AppResult<()>>;
-}
-pub(crate) struct DeliverBox<S: SubscriptionHandlers>(pub Arc<S>);
-impl<S: SubscriptionHandlers> ErasedDeliver for DeliverBox<S> {
-    fn deliver(&self, ctx: RequestContext, event: Box<dyn Any + Send>) -> BoxFuture<'static, AppResult<()>> {
-        let s = self.0.clone();
-        Box::pin(async move {
-            let e = event.downcast::<S::Event>().map_err(|_| {
-                AppError::internal_msg(format!("emit: event is not the registered event type {}", std::any::type_name::<S::Event>()))
-            })?;
-            s.deliver(&ctx, *e).await
-        })
-    }
+pub(crate) type ErasedDeliver = dyn Fn(RequestContext, Box<dyn Any + Send>) -> BoxFuture<'static, AppResult<()>> + Send + Sync;
+
+pub(crate) fn erase_delivery<E, F, Fut>(deliver: F) -> Arc<ErasedDeliver>
+where
+    E: Send + 'static,
+    F: Fn(RequestContext, E) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = AppResult<()>> + Send + 'static,
+{
+    Arc::new(move |ctx, event| match event.downcast::<E>() {
+        Ok(event) => Box::pin(deliver(ctx, *event)),
+        Err(_) => Box::pin(async {
+            Err(AppError::internal_msg(format!("emit: event is not the registered event type {}", std::any::type_name::<E>())))
+        }),
+    })
 }
 
 /// Emits application events to the registered `deliver`.
 #[derive(Clone)]
 pub struct Notifier {
-    pub(crate) deliver: Option<Arc<dyn ErasedDeliver>>,
+    pub(crate) deliver: Option<Arc<ErasedDeliver>>,
     pub(crate) counters: Arc<Counters>,
 }
 
@@ -70,7 +70,7 @@ impl Notifier {
             return Err(AppError::unavailable("no subscription handlers are registered"));
         };
         let span = tracing::info_span!("emcp.notify.emit", outcome = tracing::field::Empty);
-        let r = d.deliver(ctx.clone(), Box::new(event)).instrument(span.clone()).await;
+        let r = d(ctx.clone(), Box::new(event)).instrument(span.clone()).await;
         span.record("outcome", if r.is_ok() { "ok" } else { "error" });
         r
     }
