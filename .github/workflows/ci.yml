@@ -39,3 +39,5 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test workspace on SQLite and PostgreSQL
         run: cargo nextest run --workspace --locked --profile ci --test-threads 2
+      - name: Test documentation examples
+        run: cargo test --doc --workspace --locked
