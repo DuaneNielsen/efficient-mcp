@@ -158,6 +158,47 @@ async fn mcp_vec_tool_omits_output_schema_and_returns_clean_json_array_text() {
     s.stop().await;
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "TaskState")]
+struct Branch {
+    children: Vec<Branch>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Tree {
+    root: Branch,
+}
+
+struct BuildTree;
+impl Handler for BuildTree {
+    type Input = EmptyIn;
+    type Output = Tree;
+    const NAME: &'static str = "build_tree";
+    const DESCRIPTION: &'static str = "Return a nested tree.";
+    const SESSION: SessionUse = SessionUse::None;
+    const COMPLETION: Completion = Completion::LongRunning;
+
+    async fn call(&self, _ctx: &RequestContext, _: EmptyIn) -> AppResult<Tree> {
+        Ok(Tree { root: Branch { children: vec![Branch { children: vec![] }] } })
+    }
+}
+
+emcp_testkit::backend_cases!(ticket_schema_preserves_application_definitions);
+async fn ticket_schema_preserves_application_definitions() {
+    let app = AppBuilder::new(id("tree")).tool(BuildTree).build().unwrap();
+    let server = TestServer::start(app, TestConfig::default()).await;
+    let client = server.mcp(None).await;
+    let tools = client.list_tools().await;
+    let tool = tools.iter().find(|t| t["name"] == "build_tree").unwrap();
+    // The handler's recursive type deliberately shares the framework task enum's schema name.
+    assert!(tool["outputSchema"]["$defs"]["TaskState"].is_object(), "{tool}");
+    let created = client.call("build_tree", json!({}), CallMeta::default()).await;
+    let task = client.task_result(created["taskId"].as_str().unwrap()).await;
+    assert_mcp_output_schema(tool, &task["result"]);
+    let ticket = emcp::TaskTicket { ticket: "example".into(), status: TaskState::Working, poll_after_ms: 250 };
+    assert_mcp_output_schema(tool, &json!({"structuredContent": ticket}));
+}
+
 emcp_testkit::backend_cases!(context_spill_helpers_write_and_reject_traversal, flavor = "multi_thread");
 async fn context_spill_helpers_write_and_reject_traversal() {
     let app = AppBuilder::new(id("v26-spill")).tool(ExportSpill).build().unwrap();
