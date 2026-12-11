@@ -51,6 +51,18 @@ async fn task_failure_carries_the_handler_error() {
     let (_, r) = s.rest().task_result(t["ticket"].as_str().unwrap(), None, Duration::from_secs(10)).await;
     assert_eq!(r["status"], "failed");
     assert_envelope(&r["result"], "NOT_FOUND");
+    // The same handler error is returned within the MCP completed payload.
+    let m = s.mcp(Some("task-errors")).await;
+    let call = m.call("bill_of_materials", json!({"root_id": "ghost"}), CallMeta::default()).await;
+    let ticket = call["taskId"].as_str().unwrap();
+    let task = m.task_result(ticket).await;
+    assert_eq!(task["status"], "completed", "{task}");
+    assert_eq!(task["result"]["isError"], true);
+    let (status, rest) = s.rest().task_result(ticket, Some("task-errors"), Duration::from_secs(10)).await;
+    assert_eq!(status, 200);
+    assert_eq!(rest["status"], "failed");
+    assert_eq!(rest["result"], task["result"]["structuredContent"]);
+    assert_envelope(&rest["result"], "NOT_FOUND");
 }
 
 emcp_testkit::backend_cases!(large_results_spill_to_a_file_and_are_freed_after_retention);
@@ -100,9 +112,13 @@ async fn cancel_and_capacity() {
     assert_eq!((st, v["status"].as_str()), (202, Some("working")));
     let (st, v) = s.rest().delete(&format!("/_emcp/tasks/{ticket}"), None).await;
     assert_eq!((st, v["status"].as_str()), (200, Some("cancelled")));
-    // Capacity is free again.
-    let (st, _) = s.rest().post("/bom", &json!({"root_id": "root"}), None).await;
-    assert_eq!(st, 202);
+    // Native MCP cancellation reaches the same terminal state.
+    let m = s.mcp(Some("cancel")).await;
+    let call = m.call("bill_of_materials", json!({"root_id": "root"}), CallMeta::default()).await;
+    let id = call["taskId"].as_str().expect("capacity is free again");
+    let cancel = m.task_cancel(id).await;
+    assert!(cancel.get("error").is_none(), "{cancel}");
+    assert_eq!(m.task_get(id).await["status"], "cancelled");
 }
 
 emcp_testkit::backend_cases!(mcp_task_flow_with_tasks_extension);
@@ -144,7 +160,37 @@ async fn mcp_client_without_tasks_gets_the_result_inline() {
     tree(&s, 2).await;
     let m = s.mcp_without_tasks(None).await;
     let r = m.call("bill_of_materials", json!({"root_id": "root"}), CallMeta::default()).await;
+    assert!(r.pointer("/_meta/emcp~1task").is_none());
+    let tools = m.list_tools().await;
+    assert_mcp_output_schema(tools.iter().find(|t| t["name"] == "bill_of_materials").unwrap(), &r);
     assert_eq!(r["structuredContent"]["lines"].as_array().map(|a| a.len()), Some(3), "{r}");
+}
+
+emcp_testkit::backend_cases!(pending_mcp_call_links_to_the_same_result_on_mcp_and_rest);
+async fn pending_mcp_call_links_to_the_same_result_on_mcp_and_rest() {
+    let s = server_with("app: {bom_delay_ms: 300}\ntasks: {wait: {max: 10}}").await;
+    tree(&s, 1).await;
+    let client = s.mcp_without_tasks(Some("owner")).await;
+    let ticket = client.call("bill_of_materials", json!({"root_id": "root"}), CallMeta::default()).await;
+    let tools = client.list_tools().await;
+    let tool = tools.iter().find(|t| t["name"] == "bill_of_materials").unwrap();
+    assert_mcp_output_schema(tool, &ticket);
+    let uri = ticket["_meta"]["emcp/task"]["result_uri"].as_str().unwrap();
+    let path = ticket["_meta"]["emcp/task"]["result_path"].as_str().unwrap();
+    assert!(ticket["content"].as_array().unwrap().iter().any(|c| c["type"] == "resource_link" && c["uri"] == uri));
+    let other = s.mcp_without_tasks(Some("other")).await;
+    assert_eq!(other.read_resource(uri).await["error"]["code"], -32002);
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let read = client.read_resource(uri).await;
+            let task: serde_json::Value = serde_json::from_str(read["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+            if task["status"] != "working" { break task; }
+            tokio::time::sleep(Duration::from_millis(ticket["structuredContent"]["poll_after_ms"].as_u64().unwrap())).await;
+        }
+    }).await.expect("linked task completed");
+    assert_eq!(done["status"], "completed");
+    assert_output_schema::<BillOfMaterials>(&done["result"]["output"]);
+    assert_eq!(s.rest().get(path, Some("owner")).await, (200, done));
 }
 
 emcp_testkit::backend_cases!(direct_composition_runs_long_running_inline);

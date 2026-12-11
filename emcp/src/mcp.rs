@@ -590,7 +590,13 @@ impl McpServer {
                         m.remove("$schema");
                     }
                     let spill = json!({"type": "object", "properties": {"spill": spill_inner}, "required": ["spill"]});
-                    let mut s = json!({"type": "object", "oneOf": [o, spill]});
+                    // A task-unaware caller can also receive a working ticket. An application
+                    // is free to return an object matching either framework shape.
+                    let mut ticket = crate::handler::schema_of::<crate::TaskTicket>();
+                    if let Some(m) = ticket.as_object_mut() {
+                        m.remove("$schema");
+                    }
+                    let mut s = json!({"type": "object", "anyOf": [o, spill, ticket]});
                     if let Some(d) = defs {
                         s["$defs"] = d;
                     }
@@ -655,6 +661,7 @@ impl McpServer {
             Some(TaskOutcome::Spilled(sp)) => {
                 let summary = format!("result spilled to {} ({} bytes, sha256 {}); summary: {}", sp.path.display(), sp.bytes, sp.sha256, sp.summary);
                 let mut r = CallToolResult::structured(json!({"spill": sp}));
+                r.meta = Some(MetaObject(Map::from_iter([("emcp/spilled".into(), json!(true))])));
                 let mut link = Resource::new(format!("file://{}", sp.path.display()), "spilled-result");
                 link.mime_type = Some("application/json".into());
                 r.content = vec![ContentBlock::resource_link(link), ContentBlock::text(summary)];
@@ -711,15 +718,21 @@ impl McpServer {
                             CallToolResponse::Task(CreateTaskResult::new(task))
                         } else {
                             // Clients without the MCP tasks extension: wait up to tasks.wait.max, else hand back
-                            // the ticket (pollable over REST /_emcp/tasks/{ticket}).
+                            // the ticket with links for MCP and REST callers.
                             match rt.tasks.result(&ticket.ticket, &subject, session.as_ref(), rt.tasks.inner.wait_max).await {
                                 Ok(Ok(r)) => Self::task_call_result(r.result).into(),
                                 Ok(Err(_)) => {
                                     let mut r = CallToolResult::structured(serde_json::to_value(&ticket).unwrap_or_default());
-                                    r.content = vec![ContentBlock::text(format!(
-                                        "still working: ticket {}; poll GET /_emcp/tasks/{}/result?wait_ms=<n> with the same session",
-                                        ticket.ticket, ticket.ticket
-                                    ))];
+                                    let uri = format!("emcp-task://result/{}", ticket.ticket);
+                                    let rest = format!("/_emcp/tasks/{}/result", ticket.ticket);
+                                    let links = json!({"result_uri": uri, "result_path": rest});
+                                    r.meta = Some(MetaObject(Map::from_iter([("emcp/task".into(), links)])));
+                                    let mut link = Resource::new(&uri, "task-result");
+                                    link.mime_type = Some("application/json".into());
+                                    r.content = vec![
+                                        ContentBlock::text(format!("Still working. Read {uri} over MCP or GET {rest} over REST with the same session.")),
+                                        ContentBlock::resource_link(link),
+                                    ];
                                     r.into()
                                 }
                                 Err(e) => {
@@ -869,7 +882,7 @@ impl ServerHandler for McpServer {
         Ok(out)
     }
 
-    async fn read_resource(&self, request: ReadResourceRequestParams, _c: McpContext<RoleServer>) -> Result<ReadResourceResponse, McpError> {
+    async fn read_resource(&self, request: ReadResourceRequestParams, context: McpContext<RoleServer>) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.as_str();
         if let Some(name) = uri.strip_prefix("skill://").and_then(|s| s.strip_suffix("/SKILL.md")) {
             if let Some(s) = self.rt.skills.iter().find(|s| s.name == name) {
@@ -878,6 +891,23 @@ impl ServerHandler for McpServer {
         }
         if let Some(x) = self.rt.resources.iter().find(|x| x.uri == uri) {
             return Ok(ReadResourceResult::new(vec![ResourceContents::text((x.read)(), uri).with_mime_type(x.mime)]).into());
+        }
+        if let Some(ticket) = uri.strip_prefix("emcp-task://result/") {
+            let ctx = self.context(&meta_of(&context, None), &context)
+                .map_err(|e| McpError::invalid_params(e.message, None))?;
+            let result = self.rt.tasks.result(ticket, &ctx.principal().subject, ctx.session.as_ref(), Duration::ZERO)
+                .await.map_err(|e| {
+                    if e.code.as_str() == "NOT_FOUND" {
+                        McpError::resource_not_found(e.message, None)
+                    } else {
+                        McpError::internal_error(e.message, Some(json!({"code": e.code.as_str()})))
+                    }
+                })?;
+            let body = match result {
+                Ok(done) => serde_json::to_string(&done),
+                Err(working) => serde_json::to_string(&working),
+            }.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(body, uri).with_mime_type("application/json")]).into());
         }
         Err(McpError::resource_not_found(format!("unknown resource {uri}"), None))
     }
@@ -896,6 +926,16 @@ mod tests {
     use super::resolve_mcp_session;
     use axum::http::{HeaderMap, HeaderValue};
     use serde_json::{Map, json};
+
+    #[test]
+    fn scalar_and_null_tool_results_round_trip_as_json_text() {
+        for value in [json!(null), json!(false), json!(2), json!("two")] {
+            let result = serde_json::to_value(super::tool_result(value.clone())).unwrap();
+            assert!(result.get("structuredContent").is_none());
+            let decoded: serde_json::Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(decoded, value);
+        }
+    }
 
     #[test]
     fn resolve_mcp_session_precedence_and_missing() {
