@@ -211,6 +211,7 @@ pub(crate) struct CollectionRt {
     pub indexed: HashSet<String>,
     pub types: Vec<String>,
     pub schemas: Vec<(String, Value)>,
+    filter_types: HashMap<String, jsonschema::Validator>,
 }
 
 /// Compiled document and link declarations.
@@ -231,6 +232,29 @@ impl Schemas {
             c.types.push(t.name.to_string());
             c.schemas.push((t.name.to_string(), t.schema.clone()));
             c.indexed.extend(t.indexed_fields.iter().map(|f| f.to_string()));
+        }
+        // Query thresholds need only a compatible type (e.g. a numeric threshold outside
+        // a field's minimum/maximum is still meaningful). A collection may contain several
+        // document types. When any one leaves the field unconstrained, keep it queryable
+        // with any scalar.
+        for collection in s.collections.values_mut() {
+            for field in &collection.indexed {
+                let mut types = std::collections::BTreeSet::new();
+                let constrained = collection.schemas.iter().all(|(_, schema)| {
+                    let property = field.split('.').try_fold(schema, |s, name| s.get("properties")?.get(name));
+                    match property.and_then(|s| s.get("type")) {
+                        Some(Value::String(t)) => { types.insert(t.as_str()); }
+                        Some(Value::Array(ts)) => types.extend(ts.iter().filter_map(Value::as_str)),
+                        _ => return false,
+                    }
+                    true
+                });
+                if constrained {
+                    let validator = jsonschema::validator_for(&json!({"type": types}))
+                        .map_err(|e| StoreError::Schema(format!("indexed field {field}: {e}")))?;
+                    collection.filter_types.insert(field.clone(), validator);
+                }
+            }
         }
         for l in links {
             s.links.insert(l.name.to_string(), l.clone());
@@ -1443,6 +1467,16 @@ fn run_query_inner(conn: &Session, schemas: &Schemas, c: &str, q: &Query, max_li
     for f in &q.filters {
         let e = field_expr(&f.field)?;
         let bad = || AppError::invalid_input(format!("filter value for {} must be a scalar (an array of scalars for In)", f.field)).with_details(json!({"field": f.field}));
+        let bind_filter = |value: &Value| -> AppResult<Bind> {
+            let key = bind_key(value).ok_or_else(bad)?;
+            // Eq/Ne null also query for absent fields, including optional non-null fields.
+            let checks_presence = value.is_null() && matches!(f.op, FilterOp::Eq | FilterOp::Ne);
+            if !checks_presence && coll.filter_types.get(&f.field).is_some_and(|t| !t.is_valid(value)) {
+                return Err(AppError::invalid_input(format!("filter value for {} has an incompatible JSON type", f.field))
+                    .with_details(json!({"field": f.field, "collection": c})));
+            }
+            Ok(key)
+        };
         match f.op {
             FilterOp::In => {
                 let arr = f.value.as_array().ok_or_else(bad)?;
@@ -1453,11 +1487,11 @@ fn run_query_inner(conn: &Session, schemas: &Schemas, c: &str, q: &Query, max_li
                 let ph: Vec<&str> = arr.iter().map(|_| key_param).collect();
                 sql.push_str(&format!(" AND {e} IN ({})", ph.join(",")));
                 for v in arr {
-                    args.push(bind_key(v).ok_or_else(bad)?);
+                    args.push(bind_filter(v)?);
                 }
             }
             op => {
-                let v = bind_key(&f.value).ok_or_else(bad)?;
+                let v = bind_filter(&f.value)?;
                 if v == Bind::Null {
                     match op {
                         FilterOp::Eq => sql.push_str(&format!(" AND {e} IS NULL")),
