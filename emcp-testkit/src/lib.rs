@@ -24,6 +24,8 @@ use std::time::Duration;
 pub use emcp;
 
 mod postgres;
+mod process;
+pub use process::BinaryTestServer;
 
 /// nextest isolates each case in its own process, including its choice of backend.
 static POSTGRES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

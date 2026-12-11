@@ -49,8 +49,23 @@ async fn put_then_get() {
   (config), 3 (store), 4 (bind), 5 (lifecycle).
 - Direct access for set-up and assertions: `s.store()`, `s.context()` (a `Direct` context),
   `s.metrics()` (`emcp.*` counters), `s.wait_hooks_idle(timeout).await`.
-- `TestServer` is in-process only. To test the real binary use `std::process::Command` with
-  `env!("CARGO_BIN_EXE_<bin>")` from an integration test (`skills_config_lifecycle.rs`).
+- To exercise the compiled CLI, launch it with `BinaryTestServer::start`. Use a test-owned directory,
+  JSON info logs, and a loopback bind with port zero. The test kit reads the bound address from
+  the ready event. Its REST and MCP clients use the same interfaces as the in-process server.
+  On Unix, `stop` sends SIGTERM and waits for the shutdown hooks. Dropping the handle cleans up the child.
+
+  ```rust
+  let dir = TestDb::new("catalog-cli");
+  let server = BinaryTestServer::start(
+      std::process::Command::new(env!("CARGO_BIN_EXE_parts-catalog"))
+          .current_dir(dir.root())
+          .env("PARTS_CATALOG__SERVER__REST__BIND", "127.0.0.1:0"),
+      std::time::Duration::from_secs(20),
+  )?;
+  let (status, _) = server.rest().get("/_emcp/health", None).await;
+  assert_eq!(status, 200);
+  server.stop(std::time::Duration::from_secs(20))?;
+  ```
 - Put `server()`, `server_with(yaml)` and create helpers in `tests/common/mod.rs`
   (see the example's).
 
@@ -175,8 +190,12 @@ behavioural_check(&s).await.unwrap();
 - Config: an invalid value, an unknown key or a bad env override each fail start with exit 2 and the
   key named. Use `try_start_with_db`, or run the binary and check `--print-effective-config` masks
   secrets (`skills_config_lifecycle.rs`).
-- There is no `negative-control` command: negative controls are ordinary tests like the above
-  (`telemetry_memory_faults.rs`).
+Run the example's negative control from the repository root. It substitutes a schema-valid but
+incorrect result and checks that the behavior assertion detects it.
+
+```sh
+cargo nextest run --profile ci -p parts-catalog --test telemetry_memory_faults -E 'test(negative_control)'
+```
 
 ## 11. Telemetry
 

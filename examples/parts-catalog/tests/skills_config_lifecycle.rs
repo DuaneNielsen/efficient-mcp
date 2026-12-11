@@ -97,6 +97,8 @@ async fn binary_prints_masked_config_and_runs_until_sigterm() {
         assert!(text.contains("storage.url = \"********\"") && !text.contains(url));
     }
     assert!(text.contains("app.currency = \"CHF\"") && text.contains("parts-catalog.yaml"), "{text}");
+    assert!(text.contains("app.max_bom_depth = 16  # default"), "{text}");
+    assert!(text.contains("app.bom_delay_ms = 0  # default"), "{text}");
     assert!(text.contains("app.supplier_api_key = \"********\"") && !text.contains("hunter2"), "{text}");
     // Bad config: exit 2 with a structured error line.
     let out = std::process::Command::new(bin).current_dir(dir.root()).env("PARTS_CATALOG__STORAGE__READERS", "99").output().unwrap();
@@ -106,43 +108,19 @@ async fn binary_prints_masked_config_and_runs_until_sigterm() {
     let out = std::process::Command::new(bin).current_dir(dir.root()).args(["--config", "missing.yaml"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     // Run, wait for the ready line, SIGTERM, exit 0.
-    let mut child = std::process::Command::new(bin)
-        .current_dir(dir.root())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
-            let _ = tx.send(line);
-        }
-    });
-    let ready = loop {
-        let line = rx.recv_timeout(Duration::from_secs(20)).expect("ready line");
-        if line.contains("\"event\":\"ready\"") {
-            break line;
-        }
-    };
-    let v: serde_json::Value = serde_json::from_str(&ready).unwrap();
-    let addr = v["fields"]["addr"].as_str().unwrap().to_string();
-    let (st, h) = {
-        let r = reqwest::get(format!("http://{addr}/_emcp/health")).await.unwrap();
-        (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap())
-    };
-    assert_eq!((st, h["status"].as_str()), (200, Some("ready")));
-    unsafe { libc_kill(child.id() as i32, 15) };
-    let status = child.wait().unwrap();
+    let server = BinaryTestServer::start(
+        std::process::Command::new(bin).current_dir(dir.root()),
+        Duration::from_secs(20),
+    ).unwrap();
+    let (st, health) = server.rest().get("/_emcp/health", None).await;
+    assert_eq!((st, health["status"].as_str()), (200, Some("ready")));
+    let tools = server.mcp(None).await.list_tools().await;
+    assert!(tools.iter().any(|tool| tool["name"] == "list_parts"));
+    let status = server.stop(Duration::from_secs(20)).unwrap();
     assert_eq!(status.code(), Some(0));
     if dir.postgres_url().is_some() {
         dir.with_store_sql(|db| assert!(!db.query("SELECT value FROM emcp_meta WHERE key='layout_version'",&[]).unwrap().is_empty()));
     } else { assert!(dir.root().join("data/parts-catalog.sqlite3").exists()); }
-}
-
-unsafe extern "C" {
-    #[link_name = "kill"]
-    fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
 emcp_testkit::backend_cases!(app_database_counts_startups_across_restart);

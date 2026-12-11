@@ -533,6 +533,7 @@ dependencies = [
  "emcp",
  "futures",
  "jsonschema",
+ "libc",
  "opentelemetry",
  "opentelemetry_sdk",
  "reqwest",

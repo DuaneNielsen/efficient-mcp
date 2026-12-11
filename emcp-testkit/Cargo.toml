@@ -23,3 +23,6 @@ opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 futures.workspace = true
 serde_yaml_ng.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
