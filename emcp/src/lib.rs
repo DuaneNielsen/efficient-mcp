@@ -54,7 +54,7 @@ pub mod telemetry;
 
 pub use stream::{EventFilter, EventStream, StoredEvent};
 pub use emcp_db::Db;
-pub use app::{App, AppBuilder, AppIdentity, AppLifecycle, BuildError, Resource, Skill, StartContext};
+pub use app::{App, AppBuilder, AppIdentity, AppLifecycle, BuildError, MissingHandler, Resource, Skill, StartContext};
 pub use config::{ConfigError, ConfigSource, EffectiveConfig, FrameworkConfig};
 pub use context::{Protocol, RequestContext, RequestId, SessionId, TraceParent};
 pub use error::{AppError, AppResult, ErrorBody, ErrorCode, ErrorEnvelope, ErrorKind};

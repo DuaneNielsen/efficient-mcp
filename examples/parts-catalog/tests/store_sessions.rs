@@ -92,6 +92,24 @@ async fn transactions_are_all_or_nothing() {
     assert_eq!((e.code.as_str(), e.details["current_rev"].as_u64()), ("CONFLICT", Some(1)));
 }
 
+emcp_testkit::backend_cases!(named_document_writes_enforce_their_preconditions);
+async fn named_document_writes_enforce_their_preconditions() {
+    let s = server().await;
+    s.store().transaction(&s.context(), |tx| {
+        let body = json!({"id": "p", "name": "part", "category": "c", "unit_cost": 1});
+        assert_eq!(tx.insert("parts", "p", "part", body.clone())?, 1);
+        assert_eq!(tx.insert("parts", "p", "part", body.clone()).unwrap_err().code.as_str(), "CONFLICT");
+        assert_eq!(tx.replace_if_rev("parts", "p", "part", body.clone(), 1)?, 2);
+        let stale = tx.replace_if_rev("parts", "p", "part", body.clone(), 1).unwrap_err();
+        assert_eq!((stale.code.as_str(), stale.details["current_rev"].as_u64()), ("CONFLICT", Some(2)));
+        assert_eq!(tx.replace_if_rev("parts", "q", "part", body.clone(), 0).unwrap_err().code.as_str(), "INVALID_INPUT");
+        assert_eq!(tx.replace_if_rev("parts", "q", "part", body.clone(), 1).unwrap_err().code.as_str(), "CONFLICT");
+        assert_eq!(tx.upsert("parts", "p", "part", body.clone())?, 3);
+        assert_eq!(tx.upsert("parts", "q", "part", body)?, 1);
+        Ok(())
+    }).await.unwrap();
+}
+
 emcp_testkit::backend_cases!(links_check_targets_cycles_and_deletes);
 async fn links_check_targets_cycles_and_deletes() {
     let s = server().await;

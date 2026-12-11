@@ -72,6 +72,15 @@ async fn memory_stays_bounded_under_a_multi_session_workload() {
     assert!(report.rss_steady_bytes as f64 <= first_median as f64 * 1.25, "RSS grew: {first_median} -> {}", report.rss_steady_bytes);
 }
 
+#[tokio::test]
+#[should_panic(expected = "workload assertion reached caller")]
+async fn workload_propagates_session_assertions() {
+    let s = server().await;
+    workload::run(&s, "assertion", 1, Duration::from_millis(100), |_, _, _| async {
+        panic!("workload assertion reached caller");
+    }).await;
+}
+
 /// The claimed behaviour: get_part returns the stored part. Returns Err when it does not.
 async fn check_get_part_returns_stored_part(s: &TestServer) -> Result<(), String> {
     let (st, v) = s.rest().get("/parts/one?id=nc", None).await;

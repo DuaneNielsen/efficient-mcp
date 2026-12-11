@@ -183,6 +183,12 @@ impl TestServer {
         Self::start_with_db(app, db, cfg).await
     }
 
+    /// Starts on a fresh database and returns any framework startup error for inspection.
+    pub async fn try_start(app: App, cfg: TestConfig) -> Result<TestServer, emcp::StartupError> {
+        let db = Arc::new(TestDb::new(app.identity().name));
+        Self::try_start_with_db(app, db, cfg).await
+    }
+
     /// Starts the app on an existing `TestDb` (restart checks).
     pub async fn start_with_db(app: App, db: Arc<TestDb>, cfg: TestConfig) -> TestServer {
         match Self::try_start_with_db(app, db, cfg).await {
@@ -542,7 +548,7 @@ impl McpClient {
 
     /// `resources/read` → the whole JSON-RPC response (`result` or `error`).
     pub async fn read_resource(&self, uri: &str) -> Value {
-        self.rpc("resources/read", json!({"uri": uri})).await
+        self.rpc("resources/read", json!({"uri": uri, "_meta": self.meta(&CallMeta::default())})).await
     }
 
     /// The `Mcp-Session-Id` issued by the server on `initialize`.
@@ -636,6 +642,15 @@ pub fn assert_output_schema<H: Handler>(v: &Value) {
     assert!(errs.is_empty(), "{} output does not match its schema: {errs:?}\n{v}", H::NAME);
 }
 
+/// Validates successful MCP output against the schema actually advertised by `tools/list`.
+pub fn assert_mcp_output_schema(tool: &Value, result: &Value) {
+    let schema = tool.get("outputSchema").expect("tool advertises outputSchema");
+    let output = result.get("structuredContent").expect("result has structuredContent");
+    assert_ne!(result["isError"], true, "handler returned an error: {result}");
+    jsonschema::validator_for(schema).expect("advertised outputSchema compiles")
+        .validate(output).expect("structuredContent matches the advertised outputSchema");
+}
+
 // ---------------------------------------------------------------- telemetry
 
 /// In-memory span and log capture. Install before starting the server; one per test process.
@@ -691,6 +706,7 @@ impl TestTelemetry {
 // ---------------------------------------------------------------- faults
 
 /// Undoes its fault when dropped.
+#[must_use = "keep the handle alive for as long as the fault should be active"]
 pub struct FaultHandle {
     undo: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -780,8 +796,13 @@ pub mod workload {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         stop.store(true, Relaxed);
-        for t in tasks {
-            let _ = t.await;
+        for result in futures::future::join_all(tasks).await {
+            if let Err(error) = result {
+                if error.is_panic() {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+                panic!("workload session stopped before completion: {error}");
+            }
         }
         let mut tail: Vec<u64> = samples[samples.len() / 2..].to_vec();
         tail.sort();

@@ -102,8 +102,11 @@ Further builder calls: `.link_type`, `.on_commit`, `.http_hook`, `.http_hook_asy
   protocols. REST can expose low-level operations while MCP tools compose them.
 - GET and DELETE read their input from the query string, so it must be flat (scalars, `Option` of
   scalars). Use POST/PUT for arrays and nested input.
-- Compose in memory with `ctx.call::<GetItem>(input).await` (no HTTP, no JSON, same context), never
-  through your own REST endpoint. An unregistered callee is an `INTERNAL` error at run time.
+- Compose in memory with `ctx.call::<GetItem>(input).await` to reuse a typed handler with the same
+  request context. After building the registry and before serving, use `app.require_handler::<GetItem>()?`
+  to check the callee. For a feature-dependent call, run this check when that feature is enabled.
+  A missing dependency identifies the handler name and Rust type. Dynamic calls still check registration
+  at invocation and return `INTERNAL` if the target is missing.
 - Errors: `AppError::invalid_input / not_found / conflict / unavailable(msg)`,
   `AppError::internal(cause)` (cause logged, never sent), `AppError::domain(ErrorCode::new("ITEM_LOCKED"),
   msg)` (HTTP 400; `.with_http_status(..)`). `.with_details(json!({..}))`: ids and counts, never
@@ -234,8 +237,12 @@ async fn delete_task(State(ctx): State<CustomHttpContext>, Path(id): Path<String
 
 ## 5. Document store
 
-- `DocumentType { name, collection, schema (JSON Schema 2020-12), indexed_fields }` once per type.
-  Every `put` validates the whole body. Only `indexed_fields` can be filtered or ordered.
+- Register a declaration once per type with
+  `DocumentType::try_new("item", "items", item_schema(), &["status"])?`. This checks each name
+  at declaration time and accepts ASCII letters, digits, underscores, periods and hyphens.
+  Existing struct literals support opaque document-type identifiers. Both forms check collection and
+  indexed-field names when building the app. Every write validates the whole body against its JSON
+  Schema (2020-12). Only indexed fields can be filtered or ordered.
 - Reads: `store.get(coll, id)`; `store.query(coll, Query::new().filter(Filter::eq("status", "open"))
   .filter(Filter::new("n", FilterOp::Le, 5)).order_by("n", Order::Asc).limit(50).after(cursor))` gives
   `Page { items, next }` (pass `next` back as `Cursor`); `store.query_all(coll, Query::new())` and
@@ -248,7 +255,7 @@ async fn delete_task(State(ctx): State<CustomHttpContext>, Path(id): Path<String
 ```rust
 let committed = ctx.store().transaction(ctx, move |tx| {
     let id = tx.next_id("items", "item-")?; // atomic monotonic ID ("item-1", "item-2", ...)
-    let rev = tx.put("items", &id, "item", body, Some(0))?; // CONFLICT on mismatch
+    let rev = tx.insert("items", &id, "item", body)?; // CONFLICT if the id exists
     tx.link("depends_on", DocRef::new("items", &id), DocRef::new("items", &dep))?;
     Ok((id, rev))
 }).await?;   // Committed { value, commit_seq, .. }
@@ -261,13 +268,16 @@ let committed = ctx.store().transaction(ctx, move |tx| {
   persisted in the configured database, survive restarts, roll back if their enclosing transaction fails, and scale
   without limit.
 
-- **Write-contention retries:** when a read-modify-write checks `Some(expected_rev)` across
+- **Write-contention retries:** when a read-modify-write uses `replace_if_rev` across
   concurrent callers, wrap the write with `ctx.store().write_retry(|| ...)` (sync) or
   `ctx.store().write_retry_async(|| async { ... }).await` (async) — retries up to 5 times with
   5–20 ms backoff on `CONFLICT` or transient database contention.
 
-- Links: `.link_type(LinkType { name, from, to, acyclic })`. `expected_rev`: `None` is
-  unconditional, `Some(0)` means "must not exist yet", `Some(n)` means "must be at revision n".
+- Use `tx.insert` to require a new id, `tx.upsert` to create or replace, and
+  `tx.replace_if_rev` to replace an existing document at a positive revision. A stale revision
+  returns `CONFLICT` with the expected and current revision. Existing `tx.put` calls retain their
+  `Some(0)`, `None`, and `Some(rev)` preconditions, respectively.
+- Register links with `.link_type(LinkType { name, from, to, acyclic })`.
 - Any error (`SCHEMA_VIOLATION`, `LINK_TARGET_MISSING`, `LINK_CYCLE`, `CONFLICT`, yours) rolls the
   whole transaction back; prior state is untouched. Deleting a linked document is `CONFLICT` unless
   you unlink in the same transaction. No cascades.
@@ -302,12 +312,23 @@ impl CommitHook for ItemHook {
   `LinkAdded` or `LinkRemoved`; bodies come from the store.
 - A hook may write with `ctx.store.transaction(&ctx.request, ..)`; that commit is not fed back to the
   same hook, and chains stop at `hooks.max_chain_depth`.
-- Subscriptions are yours: implement `SubscriptionHandlers` (`type Subscribe`, `Unsubscribe`, `Event`;
-  `subscribe_handler()`, `unsubscribe_handler()` returning the handler instances; `deliver(ctx,
-  event)`) and register with `.subscriptions(x)` (or `.subscriptions_with_rest(x, ...)` for custom
-  REST routes). Keep subscriber state yourself; the framework persists no cursor, ack or replay.
-- In `deliver`, `ctx.webhooks().post(ctx, &WebhookTarget::new(url), &body)` makes one attempt (adds
-  `traceparent`, `X-Request-Id`, `X-Correlation-Id`); failures return `UNAVAILABLE`.
+Register the subscribe and unsubscribe handlers just like other tools. Give each the same
+subscriber registry and register a delivery callback for your event type:
+
+```rust
+builder
+    .tool_with_rest(Subscribe(subs.clone()), Method::POST, "/subscriptions")
+    .tool_with_rest(Unsubscribe(subs.clone()), Method::POST, "/subscriptions/remove")
+    .on_notification(move |ctx, change: PartChanged| {
+        let subs = subs.clone();
+        async move { subs.deliver_change(&ctx, change).await }
+    })
+```
+
+The callback receives the emitting request's context. In parts-catalog it sends one webhook
+per matching subscriber with `ctx.webhooks().post(..)`. Your application owns the registry
+and any replay or retry policy. Existing `SubscriptionHandlers` implementations can keep
+using `.subscriptions(x)` or `.subscriptions_with_rest(x, ...)`.
 
 ### Claude Code HTTP lifecycle hooks (`POST /v1/hooks/{event}`)
 
@@ -389,19 +410,33 @@ let outcome = ctx
 - `const COMPLETION: Completion = Completion::LongRunning;` (the body of `call` is unchanged). REST
   returns `202 {ticket, status, poll_after_ms}` with `Location: /_emcp/tasks/{ticket}`; poll
   `GET /_emcp/tasks/{ticket}`, wait with `GET .../result?wait_ms=N`, cancel with `DELETE`.
-- MCP lists the tool as task-required. A client declaring the tasks extension gets a task
-  (`tasks/get`, `tasks/cancel`); otherwise the result is inline for up to `tasks.wait.max` (60 s),
-  then `{ticket, status, poll_after_ms}`.
+- With the MCP Tasks extension, `tools/call` returns a typed task handle. In rmcp 3.6 use
+  `call_tool_once` and match `CallToolResponse::Task(created)`. Pass `created.task.task_id`
+  to `get_task(GetTaskParams::new(id))` or `cancel_task(CancelTaskParams::new(id))`. Poll at
+  `pollIntervalMs` until the task is terminal. The terminal `tasks/get` includes the result.
+  Clients deciding whether to offer task controls before a call can inspect
+  `_meta["io.modelcontextprotocol/tasks"].taskSupport` on its `tools/list` entry.
+- Without the Tasks extension, MCP waits up to `tasks.wait.max` (60 s by default). A completed
+  call returns its usual output. A pending call carries `_meta["emcp/task"]` with a `result_uri`
+  for MCP `resources/read` and a `result_path` for HTTP GET. Its structured content still carries
+  `ticket`, `status`, and `poll_after_ms`. Poll either link at that interval using the original
+  credentials and logical session. The MCP resource returns the REST task object as JSON text.
+- A failed handler produces the same error envelope on either transport. For a native MCP task,
+  `completed` means the tool produced a result. Check its `isError` before using the content.
+  REST and the linked MCP resource expose a handler failure as `status: "failed"` with
+  `result.error`. Cancellation has its own `cancelled` status.
 - Implement `summarize(&self, out) -> Value`. Output above `tasks.spill.threshold_bytes` becomes
-  `spill { path, bytes, sha256, media_type, summary }` with the full content in that file. Give no
-  long-running output a top-level `spill` field.
+  `spill { path, bytes, sha256, media_type, summary }` with the full content in that file. On MCP the
+  framework marks its spill with `_meta["emcp/spilled"] = true` and a resource link. An inline
+  application object may have its own `spill` field. REST places inline data in `result.output`
+  and a framework spill in `result.spill`.
 - **Explicit spill files for async export tasks:**
   - Read the configured spill directory with `ctx.spill_dir()` (comes from `tasks.spill.dir`).
   - Write export artifacts atomically with `ctx.write_spill_file("export-1.json", &bytes)?` —
     creates `spill_dir()` if needed, writes to a unique temp file, syncs, atomically renames into
     place, rejects path traversal (`..` / `/`), and returns `AppError` if the directory is
     unwritable.
-- Tickets are in memory, bound to the caller session and lost on restart.
+- The shared store keeps ticket status and results across server restarts until expiry. Read them with the same subject and session. Cancel running work on the process executing it.
 
 ## 8. Skills
 

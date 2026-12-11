@@ -179,7 +179,7 @@ pub enum BuildError {
     QueryInputNotFlat { handler: String, field: String },
     ConfigSchemaMissing,
     InvalidTelemetryField(String),
-    /// A `LongRunning` output type with a top-level `spill` field.
+    /// Legacy error previously returned for a long-running output with a top-level `spill` field.
     SpillFieldConflict(String),
     /// A collection, field or link name the store cannot use.
     InvalidName(String),
@@ -235,10 +235,34 @@ pub struct App {
     pub(crate) telemetry_fields: Arc<Vec<&'static str>>,
 }
 
+/// A typed callee that the application expected to register for direct composition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingHandler {
+    pub name: &'static str,
+    pub rust_type: &'static str,
+}
+
+impl std::fmt::Display for MissingHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "handler {} ({}) must be registered for direct calls", self.name, self.rust_type)
+    }
+}
+
+impl std::error::Error for MissingHandler {}
+
 impl App {
     pub fn identity(&self) -> &AppIdentity {
         &self.identity
     }
+    /// Checks that a known `ctx.call::<H>` target is registered before serving requests.
+    /// For a conditional composition, call this only when the feature that uses `H` is enabled.
+    pub fn require_handler<H: Handler>(&self) -> Result<(), MissingHandler> {
+        self.registry.by_type::<H>().map(|_| ()).ok_or(MissingHandler {
+            name: H::NAME,
+            rust_type: std::any::type_name::<H>(),
+        })
+    }
+
     /// Application telemetry field names declared with `telemetry_fields`.
     pub fn telemetry_fields(&self) -> &[&'static str] {
         &self.telemetry_fields
@@ -253,6 +277,30 @@ fn is_snake(s: &str) -> bool {
 }
 fn is_store_name(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+impl DocumentType {
+    /// Creates a declaration with checked names. Names accept ASCII letters, digits, `_`, `-` and `.`.
+    pub fn try_new(name: &'static str, collection: &'static str, schema: serde_json::Value, indexed_fields: &'static [&'static str]) -> Result<Self, BuildError> {
+        if !is_store_name(name) {
+            return Err(BuildError::InvalidName(format!("document type {name:?}")));
+        }
+        let declaration = Self { name, collection, schema, indexed_fields };
+        declaration.validate_store_fields()?;
+        Ok(declaration)
+    }
+
+    fn validate_store_fields(&self) -> Result<(), BuildError> {
+        if !is_store_name(self.collection) {
+            return Err(BuildError::InvalidName(format!("collection {:?}", self.collection)));
+        }
+        for field in self.indexed_fields {
+            if !is_store_name(field) {
+                return Err(BuildError::InvalidName(format!("indexed field {field:?}")));
+            }
+        }
+        Ok(())
+    }
 }
 
 const FRAMEWORK_FIELDS: &[&str] = &["protocol", "handler", "session", "request_id", "correlation_id", "trace_id", "span_id", "name", "commit_seq", "outcome", "ticket", "url_host", "status", "collections", "changes"];
@@ -533,21 +581,14 @@ impl AppBuilder {
                     return Err(BuildError::DuplicateTool(t.clone()));
                 }
             }
-            if e.completion == crate::Completion::LongRunning && e.output_schema.pointer("/properties/spill").is_some() {
-                return Err(BuildError::SpillFieldConflict(e.name.into()));
-            }
             reg.push(tid, e);
         }
         let mut collections = HashSet::new();
         let mut type_names = HashSet::new();
         for t in &self.doc_types {
-            if !is_store_name(t.collection) || !type_names.insert(t.name) {
-                return Err(BuildError::InvalidName(format!("document type {} / collection {}", t.name, t.collection)));
-            }
-            for f in t.indexed_fields {
-                if !is_store_name(f) {
-                    return Err(BuildError::InvalidName(format!("indexed field {f}")));
-                }
+            t.validate_store_fields()?;
+            if !type_names.insert(t.name) {
+                return Err(BuildError::InvalidName(format!("duplicate document type {}", t.name)));
             }
             collections.insert(t.collection);
         }

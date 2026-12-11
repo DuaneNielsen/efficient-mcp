@@ -95,6 +95,72 @@ fn build_rejects_invalid_registries() {
     assert!(matches!(e, Some(BuildError::InvalidName(_))));
 }
 
+emcp_testkit::backend_cases!(registry_checks_composed_handlers_before_serving);
+async fn registry_checks_composed_handlers_before_serving() {
+    let app = AppBuilder::new(id("compose")).internal(PutNote).build().unwrap();
+    app.require_handler::<PutNote>().unwrap();
+    let missing = app.require_handler::<NestedGet>().unwrap_err();
+    assert_eq!(missing.name, NestedGet::NAME);
+    assert_eq!(missing.rust_type, std::any::type_name::<NestedGet>());
+    // A caller may also make a conditional choice after startup. Missing dynamic targets
+    // retain their generic wire error; the server log names the Rust type.
+    let server = TestServer::start(app, TestConfig::default()).await;
+    let err = server.context().call::<NestedGet>(Nested { inner: vec![] }).await.err().unwrap();
+    assert_eq!(err.code.as_str(), "INTERNAL");
+}
+
+#[test]
+fn document_declarations_identify_the_invalid_name() {
+    for (name, collection, fields, reason) in [
+        ("bad name", "notes", &[][..], "document type"),
+        ("note", "bad name", &[][..], "collection"),
+        ("note", "notes", &["bad name"][..], "indexed field"),
+    ] {
+        let err = DocumentType::try_new(name, collection, json!({}), fields).unwrap_err();
+        assert_eq!(err, BuildError::InvalidName(format!("{reason} \"bad name\"")));
+    }
+    let declaration = DocumentType::try_new("Note.v1", "notes-2", json!({}), &["field_1"]).unwrap();
+    AppBuilder::new(id("valid")).document_type(declaration).build().unwrap();
+    // Existing struct literals may use opaque document-type identifiers.
+    let legacy = DocumentType { name: "my schema/v1", ..note_type(false) };
+    AppBuilder::new(id("legacy")).document_type(legacy).build().unwrap();
+}
+
+#[derive(Serialize, JsonSchema)]
+struct SpillReport {
+    spill: String,
+}
+struct ReportSpill;
+impl Handler for ReportSpill {
+    type Input = NoteIn;
+    type Output = SpillReport;
+    const NAME: &'static str = "report_spill";
+    const DESCRIPTION: &'static str = "Report the contents of a spill.";
+    const SESSION: SessionUse = SessionUse::None;
+    const COMPLETION: Completion = Completion::LongRunning;
+    async fn call(&self, _: &RequestContext, input: NoteIn) -> AppResult<SpillReport> {
+        Ok(SpillReport { spill: input.text })
+    }
+}
+
+emcp_testkit::backend_cases!(application_spill_field_survives_inline_and_spilled_results);
+async fn application_spill_field_survives_inline_and_spilled_results() {
+    let app = AppBuilder::new(id("spills")).tool(ReportSpill).build().unwrap();
+    let s = TestServer::start(app, TestConfig::default().yaml("tasks: {spill: {threshold_bytes: 1024}}")).await;
+    let inline = s.mcp_without_tasks(None).await.call("report_spill", json!({"id": "a", "text": "water"}), CallMeta::default()).await;
+    assert_eq!(inline["structuredContent"], json!({"spill": "water"}));
+    assert!(inline["_meta"].get("emcp/spilled").is_none());
+    let large = "water".repeat(512);
+    let mcp = s.mcp(None).await;
+    let task = mcp.call("report_spill", json!({"id": "b", "text": large}), CallMeta::default()).await;
+    let done = mcp.task_result(task["taskId"].as_str().unwrap()).await;
+    let result = &done["result"];
+    assert_eq!(result["_meta"]["emcp/spilled"], true);
+    assert_eq!(result["content"][0]["type"], "resource_link");
+    let bytes = std::fs::read(result["structuredContent"]["spill"]["path"].as_str().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), json!({"spill": large}));
+}
+
 /// A hook whose behaviour is chosen per test.
 #[derive(Clone)]
 enum Mode {
