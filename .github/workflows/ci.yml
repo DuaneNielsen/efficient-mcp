@@ -19,7 +19,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Select stable Rust
@@ -29,7 +29,12 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - name: Prepare PostgreSQL fixture
-        run: podman pull docker.io/library/postgres:17
+        run: |
+          if podman pull public.ecr.aws/docker/library/postgres:17; then
+            podman tag public.ecr.aws/docker/library/postgres:17 docker.io/library/postgres:17
+          else
+            podman pull --retry 3 docker.io/library/postgres:17
+          fi
       - name: Build workspace
         run: cargo build --workspace --locked
       - name: Test workspace on SQLite and PostgreSQL
