@@ -78,11 +78,23 @@ async fn cutover_under_load_loses_no_acknowledged_write() {
             }
         }));
     }
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Keep the workload comparable on busy runners by counting acknowledged writes.
+    let wait_for_writes = |target| {
+        let acked = Arc::clone(&acked);
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while acked.lock().unwrap().len() < target {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("cutover workload stalled");
+        }
+    };
+    wait_for_writes(50).await;
     let t = Instant::now();
     blue.stop().await; // drain 1.2 s serving, then stop
     eprintln!("CUTOVER blue stop took {:?}", t.elapsed());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after_shutdown = acked.lock().unwrap().len();
+    wait_for_writes(after_shutdown + 51).await;
     stop.store(true, Ordering::Relaxed);
     for c in clients {
         c.await.unwrap();
