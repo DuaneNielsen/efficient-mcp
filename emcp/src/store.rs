@@ -1597,6 +1597,25 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Creates a new document, returning CONFLICT if the id already exists.
+    pub fn insert(&mut self, collection: &str, id: &str, doc_type: &str, body: Value) -> AppResult<u64> {
+        self.put(collection, id, doc_type, body, Some(0))
+    }
+
+    /// Creates a document or replaces its body regardless of the current revision.
+    pub fn upsert(&mut self, collection: &str, id: &str, doc_type: &str, body: Value) -> AppResult<u64> {
+        self.put(collection, id, doc_type, body, None)
+    }
+
+    /// Replaces an existing document at the supplied revision. Revisions start at one.
+    pub fn replace_if_rev(&mut self, collection: &str, id: &str, doc_type: &str, body: Value, rev: u64) -> AppResult<u64> {
+        if rev == 0 {
+            return Err(AppError::invalid_input("replace_if_rev requires a positive document revision")
+                .with_details(json!({"expected_rev": rev})));
+        }
+        self.put(collection, id, doc_type, body, Some(rev))
+    }
+
     /// Creates or replaces a document after validating the whole body; returns the new rev.
     /// `expected_rev`: `Some(0)` means "must not exist", `Some(n)` must match the current rev.
     pub fn put(&mut self, collection: &str, id: &str, doc_type: &str, body: Value, expected_rev: Option<u64>) -> AppResult<u64> {

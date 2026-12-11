@@ -39,9 +39,9 @@ async fn tools_list_reflects_exposures_and_schemas() {
     let get = tools.iter().find(|t| t["name"] == "get_part").unwrap();
     assert_eq!(get["inputSchema"]["properties"]["id"]["type"], "string");
     assert!(get["outputSchema"]["properties"]["part"].is_object());
-    // Long-running tool: outputSchema is oneOf [output, {spill}], marked as task-required.
+    // Long-running tool: outputSchema is anyOf [output, {spill}, working ticket], marked as task-required.
     let bom = tools.iter().find(|t| t["name"] == "bill_of_materials").unwrap();
-    assert_eq!(bom["outputSchema"]["oneOf"].as_array().map(|a| a.len()), Some(2), "{bom}");
+    assert_eq!(bom["outputSchema"]["anyOf"].as_array().map(|a| a.len()), Some(3), "{bom}");
     assert_eq!(bom["_meta"]["io.modelcontextprotocol/tasks"]["taskSupport"], "required");
     // MCP-only handler has no REST route.
     let (st, v) = s.rest().get("/describe", None).await;

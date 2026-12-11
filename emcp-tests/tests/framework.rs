@@ -95,6 +95,72 @@ fn build_rejects_invalid_registries() {
     assert!(matches!(e, Some(BuildError::InvalidName(_))));
 }
 
+emcp_testkit::backend_cases!(registry_checks_composed_handlers_before_serving);
+async fn registry_checks_composed_handlers_before_serving() {
+    let app = AppBuilder::new(id("compose")).internal(PutNote).build().unwrap();
+    app.require_handler::<PutNote>().unwrap();
+    let missing = app.require_handler::<NestedGet>().unwrap_err();
+    assert_eq!(missing.name, NestedGet::NAME);
+    assert_eq!(missing.rust_type, std::any::type_name::<NestedGet>());
+    // A caller may also make a conditional choice after startup. Missing dynamic targets
+    // retain their generic wire error; the server log names the Rust type.
+    let server = TestServer::start(app, TestConfig::default()).await;
+    let err = server.context().call::<NestedGet>(Nested { inner: vec![] }).await.err().unwrap();
+    assert_eq!(err.code.as_str(), "INTERNAL");
+}
+
+#[test]
+fn document_declarations_identify_the_invalid_name() {
+    for (name, collection, fields, reason) in [
+        ("bad name", "notes", &[][..], "document type"),
+        ("note", "bad name", &[][..], "collection"),
+        ("note", "notes", &["bad name"][..], "indexed field"),
+    ] {
+        let err = DocumentType::try_new(name, collection, json!({}), fields).unwrap_err();
+        assert_eq!(err, BuildError::InvalidName(format!("{reason} \"bad name\"")));
+    }
+    let declaration = DocumentType::try_new("Note.v1", "notes-2", json!({}), &["field_1"]).unwrap();
+    AppBuilder::new(id("valid")).document_type(declaration).build().unwrap();
+    // Existing struct literals may use opaque document-type identifiers.
+    let legacy = DocumentType { name: "my schema/v1", ..note_type(false) };
+    AppBuilder::new(id("legacy")).document_type(legacy).build().unwrap();
+}
+
+#[derive(Serialize, JsonSchema)]
+struct SpillReport {
+    spill: String,
+}
+struct ReportSpill;
+impl Handler for ReportSpill {
+    type Input = NoteIn;
+    type Output = SpillReport;
+    const NAME: &'static str = "report_spill";
+    const DESCRIPTION: &'static str = "Report the contents of a spill.";
+    const SESSION: SessionUse = SessionUse::None;
+    const COMPLETION: Completion = Completion::LongRunning;
+    async fn call(&self, _: &RequestContext, input: NoteIn) -> AppResult<SpillReport> {
+        Ok(SpillReport { spill: input.text })
+    }
+}
+
+emcp_testkit::backend_cases!(application_spill_field_survives_inline_and_spilled_results);
+async fn application_spill_field_survives_inline_and_spilled_results() {
+    let app = AppBuilder::new(id("spills")).tool(ReportSpill).build().unwrap();
+    let s = TestServer::start(app, TestConfig::default().yaml("tasks: {spill: {threshold_bytes: 1024}}")).await;
+    let inline = s.mcp_without_tasks(None).await.call("report_spill", json!({"id": "a", "text": "water"}), CallMeta::default()).await;
+    assert_eq!(inline["structuredContent"], json!({"spill": "water"}));
+    assert!(inline["_meta"].get("emcp/spilled").is_none());
+    let large = "water".repeat(512);
+    let mcp = s.mcp(None).await;
+    let task = mcp.call("report_spill", json!({"id": "b", "text": large}), CallMeta::default()).await;
+    let done = mcp.task_result(task["taskId"].as_str().unwrap()).await;
+    let result = &done["result"];
+    assert_eq!(result["_meta"]["emcp/spilled"], true);
+    assert_eq!(result["content"][0]["type"], "resource_link");
+    let bytes = std::fs::read(result["structuredContent"]["spill"]["path"].as_str().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), json!({"spill": large}));
+}
+
 /// A hook whose behaviour is chosen per test.
 #[derive(Clone)]
 enum Mode {
@@ -257,10 +323,42 @@ async fn emit_without_subscription_handlers_is_unavailable_and_counted() {
     assert_eq!(s.metrics()["emcp.notify.unhandled"], 1);
 }
 
+struct SeedNote;
+impl AppLifecycle for SeedNote {
+    async fn start(&self, ctx: &StartContext) -> AppResult<()> {
+        ctx.transaction(|tx| tx.put("notes", "seed", "note", json!({"text": "seed"}), None)).await?;
+        Ok(())
+    }
+    async fn shutdown(&self, _: &StartContext) {}
+}
+
+struct CaptureStartupSubject(Arc<Mutex<Vec<String>>>);
+impl CommitHook for CaptureStartupSubject {
+    fn name(&self) -> &'static str { "startup-subject" }
+    async fn on_commit(&self, ctx: HookContext, _: Arc<ChangeSet>) -> Result<(), HookError> {
+        self.0.lock().unwrap().push(ctx.request.principal().subject.clone());
+        Ok(())
+    }
+}
+
+emcp_testkit::backend_cases!(lifecycle_transaction_dispatches_hooks_as_configured_local_user);
+async fn lifecycle_transaction_dispatches_hooks_as_configured_local_user() {
+    let subjects = Arc::new(Mutex::new(Vec::new()));
+    let app = notes_app("seed").on_commit(CaptureStartupSubject(subjects.clone())).lifecycle(SeedNote).build().unwrap();
+    let s = TestServer::start(app, TestConfig::default().yaml("auth:\n  default_user: initializer\n")).await;
+    assert!(s.store().get("notes", "seed").await.unwrap().is_some());
+    assert!(s.wait_hooks_idle(Duration::from_secs(5)).await);
+    assert_eq!(subjects.lock().unwrap().as_slice(), ["initializer"]);
+}
+
 struct FailingStart(Arc<AtomicUsize>);
 impl AppLifecycle for FailingStart {
-    async fn start(&self, _c: &StartContext) -> AppResult<()> {
-        Err(AppError::unavailable("dependency missing"))
+    async fn start(&self, ctx: &StartContext) -> AppResult<()> {
+        ctx.transaction(|tx| {
+            tx.put("notes", "failed", "note", json!({"text": "discard me"}), None)?;
+            Err::<(), _>(AppError::unavailable("dependency missing"))
+        }).await?;
+        Ok(())
     }
     async fn shutdown(&self, _c: &StartContext) {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -271,9 +369,12 @@ async fn lifecycle_start_failure_exits_5_and_still_shuts_down() {
     let n = Arc::new(AtomicUsize::new(0));
     let app = notes_app("life").lifecycle(FailingStart(n.clone())).build().unwrap();
     let db = Arc::new(TestDb::new("life"));
-    let e = TestServer::try_start_with_db(app, db, TestConfig::default()).await.err().unwrap();
+    let e = TestServer::try_start_with_db(app, db.clone(), TestConfig::default()).await.err().unwrap();
     assert_eq!((e.phase, e.exit_code), ("lifecycle", 5));
+    assert!(e.reason.contains("dependency missing"));
     assert_eq!(n.load(Ordering::SeqCst), 1);
+    let s = TestServer::start_with_db(notes_app("life").build().unwrap(), db, TestConfig::default()).await;
+    assert!(s.store().get("notes", "failed").await.unwrap().is_none());
 }
 
 emcp_testkit::backend_cases!(schema_change_revalidates_stored_documents);

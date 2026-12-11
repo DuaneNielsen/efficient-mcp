@@ -6,7 +6,7 @@ use crate::handler::{Entry, Handler, Registry, schema_of};
 use crate::hooks::{CommitHook, ErasedHook, HookBox};
 use crate::http_hooks::{HttpHookEntry, HttpHookRequest, HttpHookResponse};
 use crate::metrics::Metrics;
-use crate::notify::{DeliverBox, ErasedDeliver, SubscriptionHandlers, Webhooks};
+use crate::notify::{erase_delivery, ErasedDeliver, SubscriptionHandlers, Webhooks};
 use crate::store::{DocumentType, LinkType, Store};
 use crate::handler::Exposure;
 use futures::future::BoxFuture;
@@ -84,6 +84,15 @@ impl StartContext {
     /// The validated `app` configuration. Panics if `C` is not the declared type.
     pub fn app_config<C: 'static>(&self) -> &C {
         self.rt.app_config::<C>()
+    }
+    /// Writes documents from a lifecycle callback using a fresh Direct request context.
+    /// A successful write dispatches commit hooks. An error rolls the transaction back.
+    pub async fn transaction<F, T>(&self, f: F) -> AppResult<crate::Committed<T>>
+    where
+        F: FnOnce(&mut crate::Tx) -> AppResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.store.transaction(&self.context(), f).await
     }
     /// A `Direct` request context for writes and composed calls made from lifecycle code.
     pub fn context(&self) -> crate::RequestContext {
@@ -170,7 +179,7 @@ pub enum BuildError {
     QueryInputNotFlat { handler: String, field: String },
     ConfigSchemaMissing,
     InvalidTelemetryField(String),
-    /// A `LongRunning` output type with a top-level `spill` field.
+    /// Legacy error previously returned for a long-running output with a top-level `spill` field.
     SpillFieldConflict(String),
     /// A collection, field or link name the store cannot use.
     InvalidName(String),
@@ -196,7 +205,7 @@ pub struct AppBuilder {
     authorizer: Option<crate::auth::Authorizer>,
     http_hooks: Vec<HttpHookEntry>,
     custom_routers: Vec<CustomRouterFn>,
-    deliver: Option<Arc<dyn ErasedDeliver>>,
+    deliver: Option<Arc<ErasedDeliver>>,
     lifecycle: Option<Arc<dyn ErasedLifecycle>>,
     config: Option<AppConfigDecl>,
     skills: Vec<Skill>,
@@ -218,7 +227,7 @@ pub struct App {
     pub(crate) authorizer: Option<crate::auth::Authorizer>,
     pub(crate) http_hooks: Arc<Vec<HttpHookEntry>>,
     pub(crate) custom_routers: Arc<Vec<CustomRouterFn>>,
-    pub(crate) deliver: Option<Arc<dyn ErasedDeliver>>,
+    pub(crate) deliver: Option<Arc<ErasedDeliver>>,
     pub(crate) lifecycle: Option<Arc<dyn ErasedLifecycle>>,
     pub(crate) config: Option<AppConfigDecl>,
     pub(crate) skills: Arc<Vec<Skill>>,
@@ -226,10 +235,34 @@ pub struct App {
     pub(crate) telemetry_fields: Arc<Vec<&'static str>>,
 }
 
+/// A typed callee that the application expected to register for direct composition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingHandler {
+    pub name: &'static str,
+    pub rust_type: &'static str,
+}
+
+impl std::fmt::Display for MissingHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "handler {} ({}) must be registered for direct calls", self.name, self.rust_type)
+    }
+}
+
+impl std::error::Error for MissingHandler {}
+
 impl App {
     pub fn identity(&self) -> &AppIdentity {
         &self.identity
     }
+    /// Checks that a known `ctx.call::<H>` target is registered before serving requests.
+    /// For a conditional composition, call this only when the feature that uses `H` is enabled.
+    pub fn require_handler<H: Handler>(&self) -> Result<(), MissingHandler> {
+        self.registry.by_type::<H>().map(|_| ()).ok_or(MissingHandler {
+            name: H::NAME,
+            rust_type: std::any::type_name::<H>(),
+        })
+    }
+
     /// Application telemetry field names declared with `telemetry_fields`.
     pub fn telemetry_fields(&self) -> &[&'static str] {
         &self.telemetry_fields
@@ -244,6 +277,30 @@ fn is_snake(s: &str) -> bool {
 }
 fn is_store_name(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+impl DocumentType {
+    /// Creates a declaration with checked names. Names accept ASCII letters, digits, `_`, `-` and `.`.
+    pub fn try_new(name: &'static str, collection: &'static str, schema: serde_json::Value, indexed_fields: &'static [&'static str]) -> Result<Self, BuildError> {
+        if !is_store_name(name) {
+            return Err(BuildError::InvalidName(format!("document type {name:?}")));
+        }
+        let declaration = Self { name, collection, schema, indexed_fields };
+        declaration.validate_store_fields()?;
+        Ok(declaration)
+    }
+
+    fn validate_store_fields(&self) -> Result<(), BuildError> {
+        if !is_store_name(self.collection) {
+            return Err(BuildError::InvalidName(format!("collection {:?}", self.collection)));
+        }
+        for field in self.indexed_fields {
+            if !is_store_name(field) {
+                return Err(BuildError::InvalidName(format!("indexed field {field:?}")));
+            }
+        }
+        Ok(())
+    }
 }
 
 const FRAMEWORK_FIELDS: &[&str] = &["protocol", "handler", "session", "request_id", "correlation_id", "trace_id", "span_id", "name", "commit_seq", "outcome", "ticket", "url_host", "status", "collections", "changes"];
@@ -372,14 +429,34 @@ impl AppBuilder {
         self.lifecycle = Some(Arc::new(LifecycleBox(Arc::new(l))));
         self
     }
+    /// Registers the callback for [`crate::Notifier::emit`]. Register subscribe and
+    /// unsubscribe handler instances with [`Self::tool`] or [`Self::tool_with_rest`].
+    /// The callback receives the emitting request's context and the application's event.
+    pub fn on_notification<E, F, Fut>(mut self, deliver: F) -> Self
+    where
+        E: Send + 'static,
+        F: Fn(crate::RequestContext, E) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = AppResult<()>> + Send + 'static,
+    {
+        self.deliver = Some(erase_delivery(deliver));
+        self
+    }
+
+    fn subscription_delivery<S: SubscriptionHandlers>(self, handlers: S) -> Self {
+        let handlers = Arc::new(handlers);
+        self.on_notification(move |ctx, event| {
+            let handlers = Arc::clone(&handlers);
+            async move { handlers.deliver(&ctx, event).await }
+        })
+    }
+
     /// Registers the subscribe and unsubscribe handlers (both exposed over REST and MCP with
     /// default routes `POST /v1/{H::NAME}` and MCP tool `{H::NAME}`) and `deliver`.
     pub fn subscriptions<S: SubscriptionHandlers>(mut self, s: S) -> Self {
         let sub = s.subscribe_handler();
         let unsub = s.unsubscribe_handler();
         self = self.tool(sub).tool(unsub);
-        self.deliver = Some(Arc::new(DeliverBox(Arc::new(s))));
-        self
+        self.subscription_delivery(s)
     }
     /// Registers the subscribe and unsubscribe handlers with custom REST routes (still exposed
     /// over both REST and MCP) and `deliver`.
@@ -394,8 +471,7 @@ impl AppBuilder {
         self = self
             .tool_with_rest(sub, subscribe_route.0, subscribe_route.1)
             .tool_with_rest(unsub, unsubscribe_route.0, unsubscribe_route.1);
-        self.deliver = Some(Arc::new(DeliverBox(Arc::new(s))));
-        self
+        self.subscription_delivery(s)
     }
     /// Enables built-in durable SQLite-backed webhook subscription CRUD handlers
     /// (`register_webhook`, `list_webhooks`, `delete_webhook`), exposed over both REST
@@ -505,21 +581,14 @@ impl AppBuilder {
                     return Err(BuildError::DuplicateTool(t.clone()));
                 }
             }
-            if e.completion == crate::Completion::LongRunning && e.output_schema.pointer("/properties/spill").is_some() {
-                return Err(BuildError::SpillFieldConflict(e.name.into()));
-            }
             reg.push(tid, e);
         }
         let mut collections = HashSet::new();
         let mut type_names = HashSet::new();
         for t in &self.doc_types {
-            if !is_store_name(t.collection) || !type_names.insert(t.name) {
-                return Err(BuildError::InvalidName(format!("document type {} / collection {}", t.name, t.collection)));
-            }
-            for f in t.indexed_fields {
-                if !is_store_name(f) {
-                    return Err(BuildError::InvalidName(format!("indexed field {f}")));
-                }
+            t.validate_store_fields()?;
+            if !type_names.insert(t.name) {
+                return Err(BuildError::InvalidName(format!("duplicate document type {}", t.name)));
             }
             collections.insert(t.collection);
         }

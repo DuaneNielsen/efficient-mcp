@@ -44,9 +44,11 @@ async fn put_then_get() {
 - `TestConfig::default().yaml("app:\n  key: 1\ntasks:\n  max_active: 1\n").env("MY_APP__X", "y")`
   overlays config (same schema as the real file, including `app:`).
 - Restart on the same data: `s.restart().await` (graceful stop, same `TestDb`, new port), or
-  `TestServer::start_with_db(app, s.db(), cfg)`. `try_start_with_db` returns
-  `Err(StartupError { phase, reason, exit_code, config_errors })` so you can assert exit codes 2
-  (config), 3 (store), 4 (bind), 5 (lifecycle).
+  `TestServer::start_with_db(app, s.db(), cfg)` to start a second server on the same data.
+- To test startup errors on fresh data, call `TestServer::try_start(app, cfg).await`. To test
+  existing data, use `TestServer::try_start_with_db(app, db, cfg).await`. Both return the
+  framework's `StartupError`, including phase, reason, exit code and configuration errors.
+  See the [parts-catalog startup tests](../examples/parts-catalog/tests/skills_config_lifecycle.rs).
 - Direct access for set-up and assertions: `s.store()`, `s.context()` (a `Direct` context),
   `s.metrics()` (`emcp.*` counters), `s.wait_hooks_idle(timeout).await`.
 - To exercise the compiled CLI, launch it with `BinaryTestServer::start`. Use a test-owned directory,
@@ -156,9 +158,12 @@ Read state before, attempt, read state after:
   `s.rest().task_result(&ticket, session, timeout)` waits and returns `(200, {status: "completed",
   result: {output: ..}})`. `GET /_emcp/tasks/{t}` is the status, `DELETE` cancels, another session's
   ticket is 404, beyond `tasks.max_active` is 503 (`tasks.rs`).
-- MCP with the tasks extension: `call` returns `{resultType: "task", taskId, ..}`;
-  `m.task_result(&task_id)` returns the terminal state with `result.structuredContent`. With
-  `mcp_without_tasks` the result is returned inline.
+- With the MCP Tasks extension, pass the `taskId` returned by `call` to `m.task_result(id)`
+  or `m.task_cancel(id)`. On completion inspect `result.isError` and the tool output.
+  With `mcp_without_tasks`, fast work returns inline. For a pending ticket, pass
+  `_meta["emcp/task"].result_uri` to `m.read_resource(uri)` and decode `result.contents[0].text`.
+  Validate structured output against its advertised tool definition with
+  `assert_mcp_output_schema(tool, result)`.
 - Large output: set `tasks.spill.threshold_bytes` low; the result carries `spill { path, bytes,
   sha256, media_type, summary }`; read the file, compare its length and SHA-256, and check the summary
   equals what `summarize` returns. Lower `tasks.retention` to check the file is freed with its ticket.
@@ -186,9 +191,9 @@ behavioural_check(&s).await.unwrap();
   `ctx.call` until the `FaultHandle` drops. Return an `Err(AppError::unavailable(..))` to test callers.
 - `FaultInjector::break_store(Some(&server), StoreFault::Write | Read | Commit | Busy)` makes store
   operations return `UNAVAILABLE` (503) with the transaction rolled back; prior state unchanged.
-  `break_store(None, StoreFault::Open)` makes the next start fail with exit 3.
+  `break_store(None, StoreFault::Open)` makes startup fail with exit 3 while its handle is alive.
 - Config: an invalid value, an unknown key or a bad env override each fail start with exit 2 and the
-  key named. Use `try_start_with_db`, or run the binary and check `--print-effective-config` masks
+  key named. Use `TestServer::try_start`, or run the binary and check `--print-effective-config` masks
   secrets (`skills_config_lifecycle.rs`).
 Run the example's negative control from the repository root. It substitutes a schema-valid but
 incorrect result and checks that the behavior assertion detects it.
@@ -226,7 +231,8 @@ let path = workload::write_report(&report);   // <target>/emcp-test-reports/my-a
 ```
 
 `workload::run` drives N concurrent sessions for a duration, sampling RSS every 100 ms. The report has
-steady and peak RSS, samples, cache bytes, queue depths and drops. Include create/release cycles in
+steady and peak RSS, samples, cache bytes, queue depths and drops. An assertion failure in any
+session fails the calling test. Include create/release cycles in
 the op (create, subscribe, unsubscribe, delete) and assert your own thresholds: no growth between the
 first and second half, bounded queues (drops are counted, not grown), and that memory returns after
 sessions and subscriptions end. The framework sets no numeric limit; keep the report with the run.

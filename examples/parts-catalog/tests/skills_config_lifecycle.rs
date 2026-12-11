@@ -4,7 +4,6 @@ use common::*;
 use emcp::StoreFault;
 use emcp_testkit::*;
 use serde_json::json;
-use std::sync::Arc;
 use std::time::Duration;
 
 emcp_testkit::backend_cases!(skills_are_listed_and_served_as_resources);
@@ -39,8 +38,7 @@ async fn yaml_and_env_configure_the_app_section() {
 }
 
 async fn start_err(cfg: TestConfig) -> emcp::StartupError {
-    let db = Arc::new(TestDb::new("parts-catalog"));
-    match TestServer::try_start_with_db(parts_catalog::build_app(), db, cfg).await {
+    match TestServer::try_start(parts_catalog::build_app(), cfg).await {
         Ok(_) => panic!("start should fail"),
         Err(e) => e,
     }
@@ -62,9 +60,13 @@ async fn invalid_configuration_is_rejected_before_bind_with_every_violation() {
 
 emcp_testkit::backend_cases!(store_open_failure_exits_3);
 async fn store_open_failure_exits_3() {
-    let _f = FaultInjector::break_store(None, StoreFault::Open);
-    let e = start_err(TestConfig::default()).await;
-    assert_eq!((e.phase, e.exit_code), ("store", 3));
+    {
+        let _fault = FaultInjector::break_store(None, StoreFault::Open);
+        let e = start_err(TestConfig::default()).await;
+        assert_eq!((e.phase, e.exit_code), ("store", 3));
+    }
+    let server = TestServer::try_start(parts_catalog::build_app(), TestConfig::default()).await.unwrap();
+    server.stop().await;
 }
 
 emcp_testkit::backend_cases!(bind_failure_exits_4);

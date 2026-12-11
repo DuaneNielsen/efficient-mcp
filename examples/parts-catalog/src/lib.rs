@@ -176,7 +176,7 @@ impl Handler for CreatePart {
                         .with_http_status(http::StatusCode::CONFLICT)
                         .with_details(json!({"collection": PARTS, "id": p.id})));
                 }
-                tx.put(PARTS, &p.id, "part", body, Some(0))
+                tx.insert(PARTS, &p.id, "part", body)
             })
             .await?;
         tracing::info!(part_count_delta = 1, "part created");
@@ -201,7 +201,7 @@ impl Handler for UpdatePart {
             .store()
             .transaction(ctx, move |tx| {
                 let cur = tx.get(PARTS, &p.id)?.ok_or_else(|| AppError::not_found("no such part").with_details(json!({"collection": PARTS, "id": p.id})))?;
-                tx.put(PARTS, &p.id, "part", body, Some(cur.rev))
+                tx.replace_if_rev(PARTS, &p.id, "part", body, cur.rev)
             })
             .await?;
         Ok(Saved { id, rev: c.value })
@@ -449,8 +449,13 @@ impl SubscriptionHandlers for CatalogSubscriptions {
         Unsubscribe(self.0.clone())
     }
     async fn deliver(&self, ctx: &RequestContext, e: PartChanged) -> AppResult<()> {
+        self.0.deliver_change(ctx, e).await
+    }
+}
+
+impl Subscribers {
+    async fn deliver_change(&self, ctx: &RequestContext, e: PartChanged) -> AppResult<()> {
         let targets: Vec<Url> = self
-            .0
             .inner
             .lock()
             .unwrap()
@@ -488,7 +493,7 @@ impl CommitHook for AuditAndNotify {
                 let (pid, r, seq) = (id.clone(), *rev, cs.commit_seq);
                 ctx.store
                     .transaction(&ctx.request, move |tx| {
-                        tx.put(AUDIT, &format!("{pid}@{r}"), "audit", json!({"part_id": pid, "rev": r, "commit_seq": seq}), None)
+                        tx.upsert(AUDIT, &format!("{pid}@{r}"), "audit", json!({"part_id": pid, "rev": r, "commit_seq": seq}))
                     })
                     .await?;
                 let _ = ctx.notifier.emit(&ctx.request, PartChanged { part_id: id.clone(), rev: *rev, category, commit_seq: cs.commit_seq }).await;
@@ -533,7 +538,7 @@ pub fn identity() -> AppIdentity {
 /// The application definition: one registry served over REST and MCP.
 pub fn build_app() -> App {
     let subs = Subscribers::default();
-    AppBuilder::new(identity())
+    let app = AppBuilder::new(identity())
         .document_type(DocumentType { name: "part", collection: PARTS, schema: part_schema(), indexed_fields: &["category", "unit_cost", "name"] })
         .document_type(DocumentType { name: "audit", collection: AUDIT, schema: audit_schema(), indexed_fields: &["part_id"] })
         .link_type(LinkType { name: CONTAINS, from: PARTS, to: PARTS, acyclic: true })
@@ -548,11 +553,12 @@ pub fn build_app() -> App {
         .mcp_only(DescribePart)
         .tool_with_rest(SetPreference, Method::POST, "/preferences")
         .tool_with_rest(GetPreference, Method::GET, "/preferences")
-        .subscriptions_with_rest(
-            CatalogSubscriptions(subs),
-            (Method::POST, "/subscriptions"),
-            (Method::POST, "/subscriptions/remove"),
-        )
+        .tool_with_rest(Subscribe(subs.clone()), Method::POST, "/subscriptions")
+        .tool_with_rest(Unsubscribe(subs.clone()), Method::POST, "/subscriptions/remove")
+        .on_notification(move |ctx, change| {
+            let subs = subs.clone();
+            async move { subs.deliver_change(&ctx, change).await }
+        })
         .on_commit(AuditAndNotify)
         .database_migrations("catalog",&[db::Migration::new(1,"catalog_startups",initialize_catalog)])
         .lifecycle(Lifecycle)
@@ -560,5 +566,7 @@ pub fn build_app() -> App {
         .skill(Skill { name: "catalog-basics", summary: "How to record parts and assemblies and compute a bill of materials.", body: SKILL_BODY })
         .telemetry_fields(&["part_count_delta"])
         .build()
-        .expect("parts-catalog registry is valid")
+        .expect("parts-catalog registry is valid");
+    app.require_handler::<GetPart>().expect("bill_of_materials and describe_part compose get_part");
+    app
 }
