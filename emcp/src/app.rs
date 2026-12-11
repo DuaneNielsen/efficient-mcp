@@ -6,7 +6,7 @@ use crate::handler::{Entry, Handler, Registry, schema_of};
 use crate::hooks::{CommitHook, ErasedHook, HookBox};
 use crate::http_hooks::{HttpHookEntry, HttpHookRequest, HttpHookResponse};
 use crate::metrics::Metrics;
-use crate::notify::{DeliverBox, ErasedDeliver, SubscriptionHandlers, Webhooks};
+use crate::notify::{erase_delivery, ErasedDeliver, SubscriptionHandlers, Webhooks};
 use crate::store::{DocumentType, LinkType, Store};
 use crate::handler::Exposure;
 use futures::future::BoxFuture;
@@ -84,6 +84,15 @@ impl StartContext {
     /// The validated `app` configuration. Panics if `C` is not the declared type.
     pub fn app_config<C: 'static>(&self) -> &C {
         self.rt.app_config::<C>()
+    }
+    /// Writes documents from a lifecycle callback using a fresh Direct request context.
+    /// A successful write dispatches commit hooks. An error rolls the transaction back.
+    pub async fn transaction<F, T>(&self, f: F) -> AppResult<crate::Committed<T>>
+    where
+        F: FnOnce(&mut crate::Tx) -> AppResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.store.transaction(&self.context(), f).await
     }
     /// A `Direct` request context for writes and composed calls made from lifecycle code.
     pub fn context(&self) -> crate::RequestContext {
@@ -196,7 +205,7 @@ pub struct AppBuilder {
     authorizer: Option<crate::auth::Authorizer>,
     http_hooks: Vec<HttpHookEntry>,
     custom_routers: Vec<CustomRouterFn>,
-    deliver: Option<Arc<dyn ErasedDeliver>>,
+    deliver: Option<Arc<ErasedDeliver>>,
     lifecycle: Option<Arc<dyn ErasedLifecycle>>,
     config: Option<AppConfigDecl>,
     skills: Vec<Skill>,
@@ -218,7 +227,7 @@ pub struct App {
     pub(crate) authorizer: Option<crate::auth::Authorizer>,
     pub(crate) http_hooks: Arc<Vec<HttpHookEntry>>,
     pub(crate) custom_routers: Arc<Vec<CustomRouterFn>>,
-    pub(crate) deliver: Option<Arc<dyn ErasedDeliver>>,
+    pub(crate) deliver: Option<Arc<ErasedDeliver>>,
     pub(crate) lifecycle: Option<Arc<dyn ErasedLifecycle>>,
     pub(crate) config: Option<AppConfigDecl>,
     pub(crate) skills: Arc<Vec<Skill>>,
@@ -372,14 +381,34 @@ impl AppBuilder {
         self.lifecycle = Some(Arc::new(LifecycleBox(Arc::new(l))));
         self
     }
+    /// Registers the callback for [`crate::Notifier::emit`]. Register subscribe and
+    /// unsubscribe handler instances with [`Self::tool`] or [`Self::tool_with_rest`].
+    /// The callback receives the emitting request's context and the application's event.
+    pub fn on_notification<E, F, Fut>(mut self, deliver: F) -> Self
+    where
+        E: Send + 'static,
+        F: Fn(crate::RequestContext, E) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = AppResult<()>> + Send + 'static,
+    {
+        self.deliver = Some(erase_delivery(deliver));
+        self
+    }
+
+    fn subscription_delivery<S: SubscriptionHandlers>(self, handlers: S) -> Self {
+        let handlers = Arc::new(handlers);
+        self.on_notification(move |ctx, event| {
+            let handlers = Arc::clone(&handlers);
+            async move { handlers.deliver(&ctx, event).await }
+        })
+    }
+
     /// Registers the subscribe and unsubscribe handlers (both exposed over REST and MCP with
     /// default routes `POST /v1/{H::NAME}` and MCP tool `{H::NAME}`) and `deliver`.
     pub fn subscriptions<S: SubscriptionHandlers>(mut self, s: S) -> Self {
         let sub = s.subscribe_handler();
         let unsub = s.unsubscribe_handler();
         self = self.tool(sub).tool(unsub);
-        self.deliver = Some(Arc::new(DeliverBox(Arc::new(s))));
-        self
+        self.subscription_delivery(s)
     }
     /// Registers the subscribe and unsubscribe handlers with custom REST routes (still exposed
     /// over both REST and MCP) and `deliver`.
@@ -394,8 +423,7 @@ impl AppBuilder {
         self = self
             .tool_with_rest(sub, subscribe_route.0, subscribe_route.1)
             .tool_with_rest(unsub, unsubscribe_route.0, unsubscribe_route.1);
-        self.deliver = Some(Arc::new(DeliverBox(Arc::new(s))));
-        self
+        self.subscription_delivery(s)
     }
     /// Enables built-in durable SQLite-backed webhook subscription CRUD handlers
     /// (`register_webhook`, `list_webhooks`, `delete_webhook`), exposed over both REST

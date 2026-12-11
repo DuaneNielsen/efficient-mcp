@@ -421,7 +421,10 @@ descriptions. They are listed as MCP resources and read at `skill://<name>/SKILL
   values, including serde defaults. The display uses declared input properties and masks
   `writeOnly` values. See the [parts catalog registration](../examples/parts-catalog/src/lib.rs).
 - Own resources go in `AppLifecycle { start(&StartContext), shutdown(&StartContext) }`, registered
-  with `.lifecycle(..)`. `StartContext::context()` gives a `Direct` request context for writes.
+  with `.lifecycle(..)`. In a startup callback, use `ctx.transaction(|tx| ...).await?` to write documents.
+  A successful transaction dispatches the normal commit hooks with the configured local identity.
+  A closure error rolls back its writes and propagates to the callback. For a composed handler call, use
+  `ctx.context().call::<H>(input).await?`.
 
 ## 10. Telemetry
 

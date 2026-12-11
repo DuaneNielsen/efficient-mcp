@@ -257,10 +257,42 @@ async fn emit_without_subscription_handlers_is_unavailable_and_counted() {
     assert_eq!(s.metrics()["emcp.notify.unhandled"], 1);
 }
 
+struct SeedNote;
+impl AppLifecycle for SeedNote {
+    async fn start(&self, ctx: &StartContext) -> AppResult<()> {
+        ctx.transaction(|tx| tx.put("notes", "seed", "note", json!({"text": "seed"}), None)).await?;
+        Ok(())
+    }
+    async fn shutdown(&self, _: &StartContext) {}
+}
+
+struct CaptureStartupSubject(Arc<Mutex<Vec<String>>>);
+impl CommitHook for CaptureStartupSubject {
+    fn name(&self) -> &'static str { "startup-subject" }
+    async fn on_commit(&self, ctx: HookContext, _: Arc<ChangeSet>) -> Result<(), HookError> {
+        self.0.lock().unwrap().push(ctx.request.principal().subject.clone());
+        Ok(())
+    }
+}
+
+emcp_testkit::backend_cases!(lifecycle_transaction_dispatches_hooks_as_configured_local_user);
+async fn lifecycle_transaction_dispatches_hooks_as_configured_local_user() {
+    let subjects = Arc::new(Mutex::new(Vec::new()));
+    let app = notes_app("seed").on_commit(CaptureStartupSubject(subjects.clone())).lifecycle(SeedNote).build().unwrap();
+    let s = TestServer::start(app, TestConfig::default().yaml("auth:\n  default_user: initializer\n")).await;
+    assert!(s.store().get("notes", "seed").await.unwrap().is_some());
+    assert!(s.wait_hooks_idle(Duration::from_secs(5)).await);
+    assert_eq!(subjects.lock().unwrap().as_slice(), ["initializer"]);
+}
+
 struct FailingStart(Arc<AtomicUsize>);
 impl AppLifecycle for FailingStart {
-    async fn start(&self, _c: &StartContext) -> AppResult<()> {
-        Err(AppError::unavailable("dependency missing"))
+    async fn start(&self, ctx: &StartContext) -> AppResult<()> {
+        ctx.transaction(|tx| {
+            tx.put("notes", "failed", "note", json!({"text": "discard me"}), None)?;
+            Err::<(), _>(AppError::unavailable("dependency missing"))
+        }).await?;
+        Ok(())
     }
     async fn shutdown(&self, _c: &StartContext) {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -271,9 +303,12 @@ async fn lifecycle_start_failure_exits_5_and_still_shuts_down() {
     let n = Arc::new(AtomicUsize::new(0));
     let app = notes_app("life").lifecycle(FailingStart(n.clone())).build().unwrap();
     let db = Arc::new(TestDb::new("life"));
-    let e = TestServer::try_start_with_db(app, db, TestConfig::default()).await.err().unwrap();
+    let e = TestServer::try_start_with_db(app, db.clone(), TestConfig::default()).await.err().unwrap();
     assert_eq!((e.phase, e.exit_code), ("lifecycle", 5));
+    assert!(e.reason.contains("dependency missing"));
     assert_eq!(n.load(Ordering::SeqCst), 1);
+    let s = TestServer::start_with_db(notes_app("life").build().unwrap(), db, TestConfig::default()).await;
+    assert!(s.store().get("notes", "failed").await.unwrap().is_none());
 }
 
 emcp_testkit::backend_cases!(schema_change_revalidates_stored_documents);
