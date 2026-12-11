@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -127,11 +127,14 @@ impl std::fmt::Display for ConfigError {
     }
 }
 
+pub(crate) type SerializeAppConfig = fn(&dyn Any) -> Option<Value>;
+
 /// The declared `app` section type, type-erased.
 #[derive(Clone)]
 pub(crate) struct AppConfigDecl {
     pub schema: Value,
     pub parse: fn(Value) -> Result<Arc<dyn Any + Send + Sync>, String>,
+    pub serialize: Option<SerializeAppConfig>,
 }
 
 /// Where configuration comes from: command line, environment and the working directory.
@@ -168,6 +171,7 @@ pub struct EffectiveConfig {
     /// The app's data directory (`AppIdentity::data_dir` under the working directory).
     pub data_dir: PathBuf,
     secret_keys: Vec<String>,
+    display_decl: Option<AppConfigDecl>,
 }
 
 fn set_path(root: &mut Value, path: &[String], v: Value) {
@@ -513,7 +517,57 @@ pub(crate) fn resolve(
     let data_dir = src.cwd.join(identity.data_dir);
     let storage_path = f.storage.path.as_ref().map(|p| src.cwd.join(p)).unwrap_or_else(|| data_dir.join(format!("{}.sqlite3", identity.name)));
     let spill_dir = f.tasks.spill.dir.as_ref().map(|p| src.cwd.join(p)).unwrap_or_else(|| data_dir.join("spill"));
-    Ok(EffectiveConfig { framework, app_raw, app, sources, storage_path, spill_dir, data_dir, secret_keys })
+    let display_decl = app_decl.filter(|decl| decl.serialize.is_some()).cloned();
+    Ok(EffectiveConfig { framework, app_raw, app, sources, storage_path, spill_dir, data_dir, secret_keys, display_decl })
+}
+
+/// Project a serialized configuration onto the input schema. A custom serializer can
+/// emit extra properties. Only show declared properties, and apply masking inside arrays too.
+fn display_app_value(value: &Value, schema: &Value) -> Value {
+    if value.is_null() {
+        return Value::Null;
+    }
+    let masked = || Value::String("********".into());
+    if schema.get("writeOnly") == Some(&Value::Bool(true)) {
+        return masked();
+    }
+    // For Option<T>, Schemars may use anyOf(T, null). Ambiguous branches, nested
+    // references and conditionals can carry different redaction rules.
+    if let Some(options) = schema.get("anyOf").and_then(Value::as_array) {
+        let non_null: Vec<_> = options.iter()
+            .filter(|s| s.get("type").and_then(Value::as_str) != Some("null"))
+            .collect();
+        let only_annotations = schema.as_object().is_some_and(|m| {
+            m.keys().all(|k| matches!(k.as_str(), "anyOf" | "default" | "description" | "title"))
+        });
+        return match non_null.as_slice() {
+            [branch] if only_annotations => display_app_value(value, branch),
+            _ => masked(),
+        };
+    }
+    if ["$ref", "$dynamicRef", "allOf", "oneOf", "if", "then", "else", "not", "dependentSchemas", "patternProperties", "prefixItems", "contains"]
+        .iter().any(|k| schema.get(*k).is_some())
+    {
+        return masked();
+    }
+    match value {
+        Value::Object(fields) => {
+            let mut shown = Map::new();
+            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                for (key, child_schema) in props {
+                    if let Some(child) = fields.get(key) {
+                        shown.insert(key.clone(), display_app_value(child, child_schema));
+                    }
+                }
+            }
+            Value::Object(shown)
+        }
+        Value::Array(items) => match schema.get("items") {
+            Some(child_schema) => Value::Array(items.iter().map(|v| display_app_value(v, child_schema)).collect()),
+            None => masked(),
+        },
+        scalar => scalar.clone(),
+    }
 }
 
 impl EffectiveConfig {
@@ -523,16 +577,39 @@ impl EffectiveConfig {
         if self.framework.auth.api_tokens == ApiTokenConfig::default() {
             tree["auth"].as_object_mut().unwrap().remove("api_tokens");
         }
-        tree["app"] = self.app_raw.clone();
+        let mut display_warning = "";
+        tree["app"] = match (&self.display_decl, &self.app) {
+            (Some(decl), Some(app)) => {
+                let value = decl.serialize.and_then(|serialize| serialize(app.as_ref()));
+                if value.is_none() {
+                    display_warning = "# Could not serialize resolved application configuration; showing supplied app fields.\n";
+                }
+                display_app_value(value.as_ref().unwrap_or(&self.app_raw), &decl.schema)
+            }
+            _ => self.app_raw.clone(),
+        };
         tree["storage"]["path"] = Value::String(self.storage_path.display().to_string());
         tree["tasks"]["spill"]["dir"] = Value::String(self.spill_dir.display().to_string());
         let mut ls = vec![];
         leaves("", &tree, &mut ls);
-        let mut out = String::new();
+        // A file or environment variable may supply an entire object. Only the
+        // leaves actually present in that input inherit its source; serde can add
+        // sibling fields while deserializing the object.
+        let mut supplied = Vec::new();
+        if self.display_decl.is_some() {
+            leaves("app", &self.app_raw, &mut supplied);
+        }
+        let supplied: BTreeSet<String> = supplied.into_iter().map(|(key, _)| key).collect();
+        let mut out = String::from(display_warning);
         for (k, v) in ls {
             let secret = self.secret_keys.iter().any(|s| k == *s || k.starts_with(&format!("{s}.")));
             let shown = if secret && !v.is_null() { "\"********\"".to_string() } else { v.to_string() };
-            let src = self.sources.iter().find(|(s, _)| k == **s || k.starts_with(&format!("{s}."))).map(|(_, v)| v.as_str()).unwrap_or("default");
+            let resolved_default = self.display_decl.is_some() && k.starts_with("app.")
+                && !supplied.contains(&k);
+            let src = if resolved_default { "default" } else {
+                self.sources.iter().filter(|(s, _)| k == **s || k.starts_with(&format!("{s}.")))
+                    .max_by_key(|(s, _)| s.len()).map(|(_, v)| v.as_str()).unwrap_or("default")
+            };
             out.push_str(&format!("{k} = {shown}  # {src}\n"));
         }
         out

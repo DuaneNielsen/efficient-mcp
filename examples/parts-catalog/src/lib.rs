@@ -556,7 +556,7 @@ pub fn build_app() -> App {
         .on_commit(AuditAndNotify)
         .database_migrations("catalog",&[db::Migration::new(1,"catalog_startups",initialize_catalog)])
         .lifecycle(Lifecycle)
-        .config_schema::<CatalogConfig>()
+        .config_schema_with_effective_values::<CatalogConfig>()
         .skill(Skill { name: "catalog-basics", summary: "How to record parts and assemblies and compute a bill of materials.", body: SKILL_BODY })
         .telemetry_fields(&["part_count_delta"])
         .build()

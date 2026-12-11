@@ -420,13 +420,32 @@ impl AppBuilder {
         self
     }
     /// Declares the type of the `app` configuration section.
-    pub fn config_schema<C: DeserializeOwned + JsonSchema + Send + Sync + 'static>(mut self) -> Self {
+    pub fn config_schema<C: DeserializeOwned + JsonSchema + Send + Sync + 'static>(self) -> Self {
+        self.register_config::<C>(None)
+    }
+
+    /// Include resolved Serde values (including defaults) in `--print-effective-config`.
+    /// Display uses fields declared by the input schema. Write-only values and ambiguous
+    /// schema branches are masked. The configuration is deserialized exactly as for
+    /// [`Self::config_schema`]; serialization is needed only when rendering the report.
+    pub fn config_schema_with_effective_values<C>(self) -> Self
+    where
+        C: DeserializeOwned + serde::Serialize + JsonSchema + Send + Sync + 'static,
+    {
+        self.register_config::<C>(Some(|app| serde_json::to_value(app.downcast_ref::<C>()?).ok()))
+    }
+
+    fn register_config<C: DeserializeOwned + JsonSchema + Send + Sync + 'static>(
+        mut self,
+        serialize: Option<crate::config::SerializeAppConfig>,
+    ) -> Self {
         fn parse<C: DeserializeOwned + Send + Sync + 'static>(v: serde_json::Value) -> Result<Arc<dyn std::any::Any + Send + Sync>, String> {
             serde_json::from_value::<C>(v).map(|c| Arc::new(c) as Arc<dyn std::any::Any + Send + Sync>).map_err(|e| e.to_string())
         }
-        self.config = Some(AppConfigDecl { schema: schema_of::<C>(), parse: parse::<C> });
+        self.config = Some(AppConfigDecl { schema: schema_of::<C>(), parse: parse::<C>, serialize });
         self
     }
+
     pub fn skill(mut self, s: Skill) -> Self {
         self.skills.push(s);
         self
