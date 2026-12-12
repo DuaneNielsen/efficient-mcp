@@ -113,7 +113,7 @@ impl<H: Handler> ErasedHandler for Erased<H> {
             let input: H::Input = serde_json::from_value(input).map_err(|e| {
                 AppError::invalid_input(format!("input does not match the {} input schema: {}", H::NAME, redact_serde(&e)))
             })?;
-            let span = tracing::info_span!("emcp.handler", name = H::NAME, protocol = ctx.protocol.as_str(), response_bytes = tracing::field::Empty);
+            let span = tracing::info_span!("emcp.handler", name = H::NAME, protocol = ctx.protocol.as_str(), outcome = tracing::field::Empty, response_bytes = tracing::field::Empty);
             let result = match over {
                 Some(f) => f(&ctx, input),
                 None => h.call(&ctx, input).instrument(span.clone()).await,
@@ -128,7 +128,10 @@ impl<H: Handler> ErasedHandler for Erased<H> {
             })?;
             let summary = if matches!(H::COMPLETION, Completion::LongRunning) { h.summarize(&out) } else { Value::Null };
             let status = Some(h.rest_status(&out)).filter(|s| s.is_success() && *s != http::StatusCode::ACCEPTED);
-            let value = serde_json::to_value(&out).map_err(AppError::internal)?;
+            let value = serde_json::to_value(&out).map_err(AppError::internal).inspect_err(|e| {
+                crate::telemetry::record_error(&span, e);
+            })?;
+            span.record("outcome", "ok");
             if ctx.protocol == crate::Protocol::Mcp {
                 crate::telemetry::record_tool_size(&span, &value);
             }

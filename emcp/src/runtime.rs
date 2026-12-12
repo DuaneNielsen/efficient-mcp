@@ -54,10 +54,22 @@ pub(crate) struct Runtime {
     pub(crate) app_dbs: Mutex<std::collections::HashMap<String, crate::Db>>,
     pub telemetry: TelemetryGuard,
     pub request_duration: opentelemetry::metrics::Histogram<f64>,
+    pub request_refusals: opentelemetry::metrics::Counter<u64>,
     pub request_errors: opentelemetry::metrics::Counter<u64>,
 }
 
 impl Runtime {
+    pub(crate) fn count_error(&self, outcome: crate::telemetry::RequestOutcome, code: &str) {
+        use crate::telemetry::RequestOutcome;
+        let (counts, instrument) = match outcome {
+            RequestOutcome::Refused => (&self.counters.request_refusals, &self.request_refusals),
+            RequestOutcome::Failed => (&self.counters.request_errors, &self.request_errors),
+            RequestOutcome::Ok => return,
+        };
+        *counts.lock().unwrap().entry(code.to_owned()).or_default() += 1;
+        instrument.add(1, &[opentelemetry::KeyValue::new("code", code.to_owned())]);
+    }
+
     pub(crate) fn app_config<C: 'static>(&self) -> &C {
         self.config
             .app
@@ -203,6 +215,7 @@ pub async fn start(mut app: App, src: ConfigSource) -> Result<Server, StartupErr
         app_dbs: Mutex::new(Default::default()),
         telemetry: guard,
         request_duration: meter.f64_histogram("emcp.request.duration").with_unit("ms").build(),
+        request_refusals: meter.u64_counter("emcp.request.refusals").build(),
         request_errors: meter.u64_counter("emcp.request.errors").build(),
     });
     if f.auth.broker.enabled {

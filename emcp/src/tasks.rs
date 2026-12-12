@@ -460,7 +460,7 @@ impl Tasks {
         let (created, saved) = oneshot::channel();
         let me = self.clone();
         let t = ticket.clone();
-        let span = tracing::info_span!("emcp.task", ticket = %ticket, handler = entry.name, outcome = tracing::field::Empty);
+        let span = tracing::info_span!("emcp.task", ticket = %ticket, handler = entry.name, state = tracing::field::Empty, outcome = tracing::field::Empty);
         crate::telemetry::set_parent(&span, ctx.trace.as_ref());
         let span2 = span.clone();
         let rid = ctx.request_id.clone();
@@ -471,6 +471,7 @@ impl Tasks {
                     me.inner.map.lock().unwrap().remove(&t);
                     me.inner.counters.tasks_active.fetch_sub(1, Ordering::Relaxed);
                     me.inner.counters.tasks_retained.fetch_sub(1, Ordering::Relaxed);
+                    crate::telemetry::record_error(&span2, &error);
                     let _ = created.send(Err(error));
                     return;
                 }
@@ -490,7 +491,13 @@ impl Tasks {
                         (TaskState::Failed, TaskOutcome::Error(e.envelope(rid.as_str(), tid.as_deref())), None)
                     }
                 };
-                span2.record("outcome", format!("{state:?}").to_lowercase().as_str());
+                span2.record("state", format!("{state:?}").to_lowercase().as_str());
+                match &outcome {
+                    TaskOutcome::Error(env) => {
+                        crate::telemetry::RequestOutcome::from_error_kind(&env.error.kind).record(&span2, &env.error.message);
+                    }
+                    _ => { span2.record("outcome", "ok"); }
+                }
                 me.finish(&t, state, Some(outcome), spill_path);
             }
             .instrument(span),

@@ -61,8 +61,7 @@ fn json_response(status: StatusCode, v: &Value) -> Response {
 }
 
 pub(crate) fn error_response(rt: &Runtime, e: &AppError, request_id: &str, trace_id: Option<&str>) -> Response {
-    rt.counters.error(e.code.as_str());
-    rt.request_errors.add(1, &[opentelemetry::KeyValue::new("code", e.code.as_str().to_string())]);
+    rt.count_error(crate::telemetry::RequestOutcome::from_status(e.http_status()), e.code.as_str());
     let env = serde_json::to_value(e.envelope(request_id, trace_id)).unwrap_or(Value::Null);
     json_response(e.http_status(), &env)
 }
@@ -136,7 +135,7 @@ fn type_of<'a>(root: &'a Value, p: &'a Value) -> Vec<&'a str> {
 pub(crate) async fn serve_entry(rt: Arc<Runtime>, entry: Arc<Entry>, ctx: RequestContext, input: Value, is_head: bool) -> Response {
     let span = tracing::info_span!("emcp.request", protocol = ctx.protocol.as_str(), subject = ctx.principal().subject.as_str(), handler = entry.name,
         session = ctx.session.as_ref().map(|s| s.as_str()).unwrap_or(""), request_id = %ctx.request_id,
-        correlation_id = ctx.correlation_id.as_deref().unwrap_or(""), trace_id = tracing::field::Empty, response_bytes = tracing::field::Empty);
+        outcome = tracing::field::Empty, correlation_id = ctx.correlation_id.as_deref().unwrap_or(""), trace_id = tracing::field::Empty, response_bytes = tracing::field::Empty);
     crate::telemetry::set_parent(&span, ctx.trace.as_ref());
     let tid = crate::telemetry::trace_id(&span, ctx.trace.as_ref());
     if let Some(t) = &tid {
@@ -148,15 +147,16 @@ pub(crate) async fn serve_entry(rt: Arc<Runtime>, entry: Arc<Entry>, ctx: Reques
     let corr = ctx.correlation_id.clone();
     let session = ctx.session.as_ref().map(|s| s.as_str().to_string());
     let proto = ctx.protocol.as_str();
+    let mut outcome = crate::telemetry::RequestOutcome::Ok;
     let mut err_code: Option<String> = None;
     let resp = if let Some(e) = crate::auth::authorize(&rt, ctx.principal(), &entry, &input) {
-        crate::telemetry::record_error(&span, &e);
+        outcome = crate::telemetry::record_error(&span, &e);
         err_code = Some(e.code.as_str().to_string());
         error_response(&rt, &e, &rid, tid.as_deref())
     } else if entry.completion == Completion::LongRunning {
         if entry.session == crate::SessionUse::Required && ctx.session.is_none() {
             let e = AppError::session_required();
-            crate::telemetry::record_error(&span, &e);
+            outcome = crate::telemetry::record_error(&span, &e);
             err_code = Some(e.code.as_str().to_string());
             error_response(&rt, &e, &rid, tid.as_deref())
         } else {
@@ -169,7 +169,7 @@ pub(crate) async fn serve_entry(rt: Arc<Runtime>, entry: Arc<Entry>, ctx: Reques
                     r
                 }
                 Err(e) => {
-                    crate::telemetry::record_error(&span, &e);
+                    outcome = crate::telemetry::record_error(&span, &e);
                     err_code = Some(e.code.as_str().to_string());
                     error_response(&rt, &e, &rid, tid.as_deref())
                 }
@@ -179,47 +179,24 @@ pub(crate) async fn serve_entry(rt: Arc<Runtime>, entry: Arc<Entry>, ctx: Reques
         match entry.invoke(ctx, input).instrument(span.clone()).await {
             Ok(out) => json_response(out.status.unwrap_or(entry.success_status), &out.value),
             Err(e) => {
-                crate::telemetry::record_error(&span, &e);
+                outcome = crate::telemetry::record_error(&span, &e);
                 err_code = Some(e.code.as_str().to_string());
                 error_response(&rt, &e, &rid, tid.as_deref())
             }
         }
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    if let Some(code) = err_code {
-        tracing::warn!(
-            target: "emcp",
-            parent: &span,
-            event = "request",
-            protocol = proto,
-            handler = entry.name,
-            session = session.as_deref().unwrap_or(""),
-            status = resp.status().as_u16(),
-            outcome = "error",
-            error_code = %code,
-            request_id = %rid,
-            correlation_id = corr.as_deref().unwrap_or(""),
-            trace_id = tid.as_deref().unwrap_or(""),
-            duration_ms = elapsed_ms,
-            "request"
-        );
-    } else {
-        tracing::info!(
-            target: "emcp",
-            parent: &span,
-            event = "request",
-            protocol = proto,
-            handler = entry.name,
-            session = session.as_deref().unwrap_or(""),
-            status = resp.status().as_u16(),
-            outcome = "ok",
-            request_id = %rid,
-            correlation_id = corr.as_deref().unwrap_or(""),
-            trace_id = tid.as_deref().unwrap_or(""),
-            duration_ms = elapsed_ms,
-            "request"
-        );
+    crate::telemetry::RequestLog {
+        protocol: proto,
+        handler: entry.name,
+        session: session.as_deref(),
+        status: Some(resp.status().as_u16()),
+        request_id: &rid,
+        correlation_id: corr.as_deref(),
+        trace_id: tid.as_deref(),
+        duration_ms: elapsed_ms,
     }
+    .emit(&span, outcome, err_code.as_deref());
     rt.counters.request_duration_ms_sum.fetch_add(elapsed_ms, Ordering::Relaxed);
     rt.request_duration.record(started.elapsed().as_secs_f64() * 1000.0, &[opentelemetry::KeyValue::new("protocol", "rest"), opentelemetry::KeyValue::new("handler", entry.name)]);
     measure_response(resp, span, is_head)
@@ -375,6 +352,7 @@ async fn serve_http_hook(State(rt): State<Arc<Runtime>>, Path(event): Path<Strin
         session = ctx.session.as_ref().map(|s| s.as_str()).unwrap_or(""),
         request_id = %ctx.request_id,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
+        outcome = tracing::field::Empty,
         trace_id = tracing::field::Empty
     );
     crate::telemetry::set_parent(&span, ctx.trace.as_ref());
@@ -387,51 +365,29 @@ async fn serve_http_hook(State(rt): State<Arc<Runtime>>, Path(event): Path<Strin
     let corr = ctx.correlation_id.clone();
     let session = ctx.session.as_ref().map(|s| s.as_str().to_string());
     let hook_req = HttpHookRequest { event: event.clone(), headers: header_map, payload };
+    let mut outcome = crate::telemetry::RequestOutcome::Ok;
     let mut err_code: Option<String> = None;
     let resp = match (hook.handler)(ctx, hook_req).instrument(span.clone()).await {
         Ok(Some(r)) => json_response(StatusCode::OK, &r.to_wire_json(&event, hook.async_mode)),
         Ok(None) => json_response(StatusCode::OK, &json!({})),
         Err(e) => {
-            crate::telemetry::record_error(&span, &e);
+            outcome = crate::telemetry::record_error(&span, &e);
             err_code = Some(e.code.as_str().to_string());
             error_response(&rt, &e, &rid, tid.as_deref())
         }
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    if let Some(code) = err_code {
-        tracing::warn!(
-            target: "emcp",
-            parent: &span,
-            event = "request",
-            protocol = "hook",
-            handler = %event,
-            session = session.as_deref().unwrap_or(""),
-            status = resp.status().as_u16(),
-            outcome = "error",
-            error_code = %code,
-            request_id = %rid,
-            correlation_id = corr.as_deref().unwrap_or(""),
-            trace_id = tid.as_deref().unwrap_or(""),
-            duration_ms = elapsed_ms,
-            "request"
-        );
-    } else {
-        tracing::info!(
-            target: "emcp",
-            parent: &span,
-            event = "request",
-            protocol = "hook",
-            handler = %event,
-            session = session.as_deref().unwrap_or(""),
-            status = resp.status().as_u16(),
-            outcome = "ok",
-            request_id = %rid,
-            correlation_id = corr.as_deref().unwrap_or(""),
-            trace_id = tid.as_deref().unwrap_or(""),
-            duration_ms = elapsed_ms,
-            "request"
-        );
+    crate::telemetry::RequestLog {
+        protocol: "hook",
+        handler: &event,
+        session: session.as_deref(),
+        status: Some(resp.status().as_u16()),
+        request_id: &rid,
+        correlation_id: corr.as_deref(),
+        trace_id: tid.as_deref(),
+        duration_ms: elapsed_ms,
     }
+    .emit(&span, outcome, err_code.as_deref());
     rt.counters.request_duration_ms_sum.fetch_add(elapsed_ms, Ordering::Relaxed);
     rt.request_duration.record(
         started.elapsed().as_secs_f64() * 1000.0,
@@ -599,6 +555,7 @@ async fn trace_custom_http(
         session = session.as_deref().unwrap_or(""),
         request_id = %rid,
         correlation_id = corr.as_deref().unwrap_or(""),
+        outcome = tracing::field::Empty,
         trace_id = tracing::field::Empty,
         response_bytes = tracing::field::Empty
     );
@@ -617,39 +574,17 @@ async fn trace_custom_http(
         use tracing_opentelemetry::OpenTelemetrySpanExt as _;
         span.set_status(opentelemetry::trace::Status::error(format!("HTTP {}", status.as_u16())));
     }
-    if status.is_client_error() || status.is_server_error() {
-        tracing::warn!(
-            target: "emcp",
-            parent: &span,
-            event = "request",
-            protocol = "rest",
-            handler = %handler_label,
-            session = session.as_deref().unwrap_or(""),
-            status = status.as_u16(),
-            outcome = "error",
-            request_id = %rid,
-            correlation_id = corr.as_deref().unwrap_or(""),
-            trace_id = tid.as_deref().unwrap_or(""),
-            duration_ms = elapsed_ms,
-            "request"
-        );
-    } else {
-        tracing::info!(
-            target: "emcp",
-            parent: &span,
-            event = "request",
-            protocol = "rest",
-            handler = %handler_label,
-            session = session.as_deref().unwrap_or(""),
-            status = status.as_u16(),
-            outcome = "ok",
-            request_id = %rid,
-            correlation_id = corr.as_deref().unwrap_or(""),
-            trace_id = tid.as_deref().unwrap_or(""),
-            duration_ms = elapsed_ms,
-            "request"
-        );
+    crate::telemetry::RequestLog {
+        protocol: "rest",
+        handler: &handler_label,
+        session: session.as_deref(),
+        status: Some(status.as_u16()),
+        request_id: &rid,
+        correlation_id: corr.as_deref(),
+        trace_id: tid.as_deref(),
+        duration_ms: elapsed_ms,
     }
+    .emit(&span, crate::telemetry::RequestOutcome::from_status(status), None);
     rt.counters.request_duration_ms_sum.fetch_add(elapsed_ms, Ordering::Relaxed);
     rt.request_duration.record(
         started.elapsed().as_secs_f64() * 1000.0,

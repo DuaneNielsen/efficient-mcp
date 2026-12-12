@@ -653,8 +653,7 @@ impl McpServer {
     }
 
     fn error_result(&self, e: &AppError, rid: &str, tid: Option<&str>) -> CallToolResult {
-        self.rt.counters.error(e.code.as_str());
-        self.rt.request_errors.add(1, &[opentelemetry::KeyValue::new("code", e.code.as_str().to_string())]);
+        self.rt.count_error(crate::telemetry::RequestOutcome::from_status(e.http_status()), e.code.as_str());
         CallToolResult::structured_error(serde_json::to_value(e.envelope(rid, tid)).unwrap_or_default())
     }
 
@@ -683,7 +682,7 @@ impl McpServer {
         let rt = &self.rt;
         let span = tracing::info_span!("emcp.request", protocol = "mcp", subject = ctx.principal().subject.as_str(), handler = entry.name,
             session = ctx.session.as_ref().map(|s| s.as_str()).unwrap_or(""), request_id = %ctx.request_id,
-            correlation_id = ctx.correlation_id.as_deref().unwrap_or(""), trace_id = tracing::field::Empty);
+            outcome = tracing::field::Empty, correlation_id = ctx.correlation_id.as_deref().unwrap_or(""), trace_id = tracing::field::Empty);
         crate::telemetry::set_parent(&span, ctx.trace.as_ref());
         let tid = crate::telemetry::trace_id(&span, ctx.trace.as_ref());
         if let Some(t) = &tid {
@@ -695,15 +694,16 @@ impl McpServer {
         let rid = ctx.request_id.id.clone();
         let corr = ctx.correlation_id.clone();
         let session = ctx.session.as_ref().map(|s| s.as_str().to_string());
+        let mut outcome = crate::telemetry::RequestOutcome::Ok;
         let mut err_code: Option<String> = None;
         let resp: CallToolResponse = if let Some(e) = crate::auth::authorize(rt, ctx.principal(), &entry, &args) {
-            crate::telemetry::record_error(&span, &e);
+            outcome = crate::telemetry::record_error(&span, &e);
             err_code = Some(e.code.as_str().to_string());
             self.error_result(&e, &rid, tid.as_deref()).into()
         } else if entry.completion == Completion::LongRunning {
             if entry.session == crate::SessionUse::Required && ctx.session.is_none() {
                 let e = AppError::session_required();
-                crate::telemetry::record_error(&span, &e);
+                outcome = crate::telemetry::record_error(&span, &e);
                 err_code = Some(e.code.as_str().to_string());
                 self.error_result(&e, &rid, tid.as_deref()).into()
             } else {
@@ -711,7 +711,7 @@ impl McpServer {
                 let subject = ctx.principal().subject.clone();
                 match rt.tasks.submit(entry.clone(), ctx, args).await {
                     Err(e) => {
-                        crate::telemetry::record_error(&span, &e);
+                        outcome = crate::telemetry::record_error(&span, &e);
                         err_code = Some(e.code.as_str().to_string());
                         self.error_result(&e, &rid, tid.as_deref()).into()
                     }
@@ -727,7 +727,20 @@ impl McpServer {
                             // Clients without the MCP tasks extension: wait up to tasks.wait.max, else hand back
                             // the ticket with links for MCP and REST callers.
                             match rt.tasks.result(&ticket.ticket, &subject, session.as_ref(), rt.tasks.inner.wait_max).await {
-                                Ok(Ok(r)) => Self::task_call_result(&r.ticket, r.result).into(),
+                                Ok(Ok(r)) => {
+                                    if let Some((class, code, message)) = match &r.result {
+                                        Some(TaskOutcome::Error(env)) => Some((crate::telemetry::RequestOutcome::from_error_kind(&env.error.kind),
+                                            env.error.code.as_str(), env.error.message.as_str())),
+                                        None => Some((crate::telemetry::RequestOutcome::Failed, "UNAVAILABLE", "task was cancelled")),
+                                        _ => None,
+                                    } {
+                                        outcome = class;
+                                        outcome.record(&span, message);
+                                        rt.count_error(outcome, code);
+                                        err_code = Some(code.to_owned());
+                                    }
+                                    Self::task_call_result(&r.ticket, r.result).into()
+                                },
                                 Ok(Err(_)) => {
                                     let mut r = CallToolResult::structured(serde_json::to_value(&ticket).unwrap_or_default());
                                     let uri = format!("emcp-task://result/{}", ticket.ticket);
@@ -743,7 +756,7 @@ impl McpServer {
                                     r.into()
                                 }
                                 Err(e) => {
-                                    crate::telemetry::record_error(&span, &e);
+                                    outcome = crate::telemetry::record_error(&span, &e);
                                     err_code = Some(e.code.as_str().to_string());
                                     self.error_result(&e, &rid, tid.as_deref()).into()
                                 }
@@ -756,45 +769,24 @@ impl McpServer {
             match entry.invoke(ctx, args).instrument(span.clone()).await {
                 Ok(out) => tool_result(out.value).into(),
                 Err(e) => {
-                    crate::telemetry::record_error(&span, &e);
+                    outcome = crate::telemetry::record_error(&span, &e);
                     err_code = Some(e.code.as_str().to_string());
                     self.error_result(&e, &rid, tid.as_deref()).into()
                 }
             }
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        if let Some(code) = err_code {
-            tracing::warn!(
-                target: "emcp",
-                parent: &span,
-                event = "request",
-                protocol = "mcp",
-                handler = entry.name,
-                session = session.as_deref().unwrap_or(""),
-                outcome = "error",
-                error_code = %code,
-                request_id = %rid,
-                correlation_id = corr.as_deref().unwrap_or(""),
-                trace_id = tid.as_deref().unwrap_or(""),
-                duration_ms = elapsed_ms,
-                "request"
-            );
-        } else {
-            tracing::info!(
-                target: "emcp",
-                parent: &span,
-                event = "request",
-                protocol = "mcp",
-                handler = entry.name,
-                session = session.as_deref().unwrap_or(""),
-                outcome = "ok",
-                request_id = %rid,
-                correlation_id = corr.as_deref().unwrap_or(""),
-                trace_id = tid.as_deref().unwrap_or(""),
-                duration_ms = elapsed_ms,
-                "request"
-            );
+        crate::telemetry::RequestLog {
+            protocol: "mcp",
+            handler: entry.name,
+            session: session.as_deref(),
+            status: None,
+            request_id: &rid,
+            correlation_id: corr.as_deref(),
+            trace_id: tid.as_deref(),
+            duration_ms: elapsed_ms,
         }
+        .emit(&span, outcome, err_code.as_deref());
         resp
     }
 }

@@ -35,19 +35,34 @@ impl Handler for AddTask {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::invalid_input("title is required"))?
             .to_string();
+        if title == "offline" { return Err(AppError::unavailable("database offline")); }
         Ok(TaskOut { title })
+    }
+}
+
+struct AddTaskLater;
+impl Handler for AddTaskLater {
+    type Input = TaskIn;
+    type Output = TaskOut;
+    const NAME: &'static str = "add_task_later";
+    const DESCRIPTION: &'static str = "Create a task in the background.";
+    const COMPLETION: Completion = Completion::LongRunning;
+    const SESSION: SessionUse = SessionUse::None;
+    async fn call(&self, ctx: &RequestContext, input: TaskIn) -> AppResult<TaskOut> {
+        AddTask.call(ctx, input).await
     }
 }
 
 fn app() -> App {
     AppBuilder::new(id("telemetry-gaps"))
+        .tool(AddTaskLater)
         .tool_with_rest(AddTask, Method::POST, "/tasks")
         .build()
         .unwrap()
 }
 
-emcp_testkit::backend_cases!(failed_rest_and_mcp_calls_mark_otlp_error_spans_and_correlate_json_logs, flavor = "multi_thread");
-async fn failed_rest_and_mcp_calls_mark_otlp_error_spans_and_correlate_json_logs() {
+emcp_testkit::backend_cases!(rest_and_mcp_report_refusals_separately_from_failures, flavor = "multi_thread");
+async fn rest_and_mcp_report_refusals_separately_from_failures() {
     let tel = TestTelemetry::install().expect("fresh test process");
     let s = TestServer::start(app(), TestConfig::default()).await;
 
@@ -107,6 +122,23 @@ async fn failed_rest_and_mcp_calls_mark_otlp_error_spans_and_correlate_json_logs
         .await;
     assert_eq!(st_ok, 200);
 
+    let rest_fail_tid = "44444444444444444444444444444444";
+    let mcp_fail_tid = "55555555555555555555555555555555";
+    let (status, _) = s.rest().call("POST", "/tasks", Some(&json!({"title":"offline"})), &[
+        ("traceparent", &format!("00-{rest_fail_tid}-00f067aa0ba902b7-01")),
+    ]).await;
+    assert_eq!(status, 503);
+    let failure = mcp.call("add_task", json!({"title":"offline"}), CallMeta {
+        traceparent: Some(format!("00-{mcp_fail_tid}-00f067aa0ba902b7-01")), ..Default::default()
+    }).await;
+    assert_eq!(failure["structuredContent"]["error"]["code"], "UNAVAILABLE");
+
+    let task_tid = "66666666666666666666666666666666";
+    let inline = s.mcp_without_tasks(None).await.call("add_task_later", json!({}), CallMeta {
+        traceparent: Some(format!("00-{task_tid}-00f067aa0ba902b7-01")), ..Default::default()
+    }).await;
+    assert_eq!(inline["structuredContent"]["error"]["code"], "INVALID_INPUT");
+
     // Every non-empty line in stderr logs must be a structured JSON object.
     let raw_logs = tel.log_text();
     let non_empty: Vec<&str> = raw_logs.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -135,20 +167,28 @@ async fn failed_rest_and_mcp_calls_mark_otlp_error_spans_and_correlate_json_logs
         assert!(matched, "no structured request log line carries ({tid}, {rid}, {cid}, {sess}); logs:\n{raw_logs}");
     }
 
-    // Both failed REST and failed MCP calls must produce OTLP ERROR spans.
-    let err_spans = tel.error_spans();
-    assert!(
-        err_spans.iter().any(|(name, desc, tid)| name == "emcp.request" && tid == rest_err_tid && desc.contains("title is required")),
-        "expected REST emcp.request ERROR span for {rest_err_tid}; got {err_spans:?}"
-    );
-    assert!(
-        err_spans.iter().any(|(name, desc, tid)| name == "emcp.request" && tid == mcp_err_tid && desc.contains("title is required")),
-        "expected MCP emcp.request ERROR span for {mcp_err_tid}; got {err_spans:?}"
-    );
-    assert!(
-        !err_spans.iter().any(|(_, _, tid)| tid == rest_ok_tid),
-        "successful REST call should not have ERROR spans; got {err_spans:?}"
-    );
+    let spans = tel.spans();
+    let errors = tel.error_spans();
+    for (tid, outcome) in [(rest_err_tid, "refused"), (mcp_err_tid, "refused"), (rest_ok_tid, "ok"),
+                           (rest_fail_tid, "failed"), (mcp_fail_tid, "failed"), (task_tid, "refused")] {
+        for name in ["emcp.request", "emcp.handler"] {
+            assert!(spans.iter().any(|(n, attrs, trace, _)| n == name && trace == tid
+                && attrs.get("outcome").map(String::as_str) == Some(outcome)), "{name} missing {outcome} on {tid}");
+            if outcome == "failed" {
+                assert!(errors.iter().any(|(n, message, trace)| n == name && trace == tid && message == "database offline"));
+            } else {
+                assert!(!errors.iter().any(|(n, _, trace)| n == name && trace == tid));
+            }
+        }
+        assert!(parsed_logs.iter().any(|log| log["fields"]["event"] == "request" &&
+            log["fields"]["trace_id"] == tid && log["fields"]["outcome"] == outcome &&
+            log["level"] == if outcome == "failed" { "WARN" } else { "INFO" }));
+    }
+    assert!(spans.iter().any(|(name, attrs, trace, _)| name == "emcp.task" && trace == task_tid
+        && attrs.get("outcome").map(String::as_str) == Some("refused")));
+    assert_eq!(s.metrics()["emcp.request.errors"]["UNAVAILABLE"], 2);
+    assert!(s.metrics()["emcp.request.errors"]["INVALID_INPUT"].is_null());
+    assert_eq!(s.metrics()["emcp.request.refusals"]["INVALID_INPUT"], 3);
 
     s.stop().await;
 }
