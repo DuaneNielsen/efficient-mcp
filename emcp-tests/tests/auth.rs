@@ -52,7 +52,8 @@ impl Handler for Job {
     const DESCRIPTION: &'static str = "Record the calling subject";
     const COMPLETION: Completion = Completion::LongRunning;
     const SESSION: SessionUse = SessionUse::None;
-    async fn call(&self, ctx: &RequestContext, _: Value) -> AppResult<Value> {
+    async fn call(&self, ctx: &RequestContext, input: Value) -> AppResult<Value> {
+        if input["large"] == true { return Ok(json!("é€".repeat(40_000))); }
         Ok(json!({"key":ctx.user_key("doc")}))
     }
 }
@@ -677,4 +678,56 @@ async fn personal_access_tokens() {
     local.stop().await;
     b.stop().await;
     a.stop().await;
+}
+
+emcp_testkit::backend_cases!(remote_spill_chunks_are_bounded_and_owner_scoped);
+async fn remote_spill_chunks_are_bounded_and_owner_scoped() {
+    let issuer = Issuer::start().await;
+    let cfg = TestConfig::default().yaml(&format!(
+        "auth: {{enabled: true, issuer: {}, audience: {RESOURCE}}}\ntasks: {{spill: {{threshold_bytes: 1024}}}}", issuer.url));
+    let server = TestServer::start(app(), cfg.clone()).await;
+    let mut claims = issuer.claims();
+    let alice = format!("Bearer {}", issuer.sign("test", &claims));
+    claims["sub"] = json!("bob");
+    let bob = format!("Bearer {}", issuer.sign("test", &claims));
+    let headers = [("authorization", alice.as_str()), ("x-emcp-session", "shared")];
+    let client = server.mcp_with_headers(&headers).await;
+    let payload = json!("é€".repeat(40_000));
+    let expected = serde_json::to_vec(&payload).unwrap();
+    let call = client.call("job", json!({"large": true}), Default::default()).await;
+    let ticket = call["taskId"].as_str().unwrap_or_else(|| panic!("expected a native task: {call}"));
+    let task = client.task_result(ticket).await;
+    let first = format!("emcp-task://chunk/{ticket}/0");
+    assert!(task["result"]["content"].as_array().unwrap().iter().any(|item| item["uri"] == first),
+        "spilled task must advertise a remotely readable first chunk");
+
+    let live = client.read_resource(&first).await;
+    let live_chunk: Value = serde_json::from_str(live["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(live_chunk["total_bytes"], expected.len());
+    assert_eq!(live_chunk["next_uri"], format!("emcp-task://chunk/{ticket}/65536"));
+    let past_end = format!("emcp-task://chunk/{ticket}/{}", expected.len());
+    assert_eq!(client.read_resource(&past_end).await["error"]["code"], -32602);
+
+    let db = server.db();
+    server.stop().await;
+    let reader = TestServer::start_with_db(app(), db, cfg).await;
+    let owner = reader.mcp_with_headers(&headers).await;
+    for (token, session) in [(&bob, "shared"), (&alice, "other")] {
+        let other = reader.mcp_with_headers(&[("authorization", token), ("x-emcp-session", session)]).await;
+        assert_eq!(other.read_resource(&first).await["error"]["code"], -32002);
+    }
+    let mut uri = first;
+    let mut bytes = Vec::new();
+    loop {
+        let response = owner.read_resource(&uri).await;
+        let chunk: Value = serde_json::from_str(response["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+        let part = base64::engine::general_purpose::STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap();
+        assert_eq!(chunk["offset"], bytes.len());
+        assert!((1..=65536).contains(&part.len()));
+        bytes.extend(part);
+        assert!(bytes.len() <= expected.len());
+        let Some(next) = chunk["next_uri"].as_str() else { break };
+        uri = next.to_owned();
+    }
+    assert_eq!(bytes, expected);
 }

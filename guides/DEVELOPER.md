@@ -427,9 +427,17 @@ let outcome = ctx
   `result.error`. Cancellation has its own `cancelled` status.
 - Implement `summarize(&self, out) -> Value`. Output above `tasks.spill.threshold_bytes` becomes
   `spill { path, bytes, sha256, media_type, summary }` with the full content in that file. On MCP the
-  framework marks its spill with `_meta["emcp/spilled"] = true` and a resource link. An inline
+  framework marks its spill with `_meta["emcp/spilled"] = true` and supplies local and remote resource links. An inline
   application object may have its own `spill` field. REST places inline data in `result.output`
   and a framework spill in `result.spill`.
+- To download the spilled JSON over MCP, read the `task-result-chunk` resource link with
+  `resources/read`. A client polling the deferred MCP result resource can use its terminal
+  `chunk_uri` instead. The first URI is `emcp-task://chunk/{ticket}/0`.
+  Parse `contents[0].text` as JSON. Each response has a byte `offset`, `total_bytes`,
+  standard Base64 `data` (up to 65,536 decoded bytes), and `next_uri`. Decode the bytes,
+  append them in order, and follow `next_uri` until it is null. Decode UTF-8 after joining the
+  bytes since a chunk boundary can fall inside a character. The spill descriptor's `sha256`
+  covers those complete bytes. Reuse the original subject and logical session on every read.
 - **Explicit spill files for async export tasks:**
   - Read the configured spill directory with `ctx.spill_dir()` (comes from `tasks.spill.dir`).
   - Write export artifacts atomically with `ctx.write_spill_file("export-1.json", &bytes)?` —

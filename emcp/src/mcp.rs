@@ -571,6 +571,10 @@ fn resolve_mcp_session(
     (session, mcp_session_id)
 }
 
+fn spill_chunk_uri(ticket: &str, offset: u64) -> String {
+    format!("emcp-task://chunk/{ticket}/{offset}")
+}
+
 impl McpServer {
     fn tools(&self) -> Vec<Tool> {
         let mut out = vec![];
@@ -655,7 +659,7 @@ impl McpServer {
     }
 
     /// The CallToolResult for a finished task.
-    fn task_call_result(outcome: Option<TaskOutcome>) -> CallToolResult {
+    fn task_call_result(ticket: &str, outcome: Option<TaskOutcome>) -> CallToolResult {
         match outcome {
             Some(TaskOutcome::Output(v)) => tool_result(v),
             Some(TaskOutcome::Spilled(sp)) => {
@@ -664,7 +668,10 @@ impl McpServer {
                 r.meta = Some(MetaObject(Map::from_iter([("emcp/spilled".into(), json!(true))])));
                 let mut link = Resource::new(format!("file://{}", sp.path.display()), "spilled-result");
                 link.mime_type = Some("application/json".into());
-                r.content = vec![ContentBlock::resource_link(link), ContentBlock::text(summary)];
+                let chunk_uri = spill_chunk_uri(ticket, 0);
+                let mut chunk = Resource::new(chunk_uri, "task-result-chunk");
+                chunk.mime_type = Some("application/json".into());
+                r.content = vec![ContentBlock::resource_link(link), ContentBlock::text(summary), ContentBlock::resource_link(chunk)];
                 r
             }
             Some(TaskOutcome::Error(env)) => CallToolResult::structured_error(serde_json::to_value(env).unwrap_or_default()),
@@ -720,7 +727,7 @@ impl McpServer {
                             // Clients without the MCP tasks extension: wait up to tasks.wait.max, else hand back
                             // the ticket with links for MCP and REST callers.
                             match rt.tasks.result(&ticket.ticket, &subject, session.as_ref(), rt.tasks.inner.wait_max).await {
-                                Ok(Ok(r)) => Self::task_call_result(r.result).into(),
+                                Ok(Ok(r)) => Self::task_call_result(&r.ticket, r.result).into(),
                                 Ok(Err(_)) => {
                                     let mut r = CallToolResult::structured(serde_json::to_value(&ticket).unwrap_or_default());
                                     let uri = format!("emcp-task://result/{}", ticket.ticket);
@@ -843,7 +850,7 @@ impl ServerHandler for McpServer {
             TaskState::Completed | TaskState::Failed => {
                 let r = self.rt.tasks.result(&ticket, &ctx.principal().subject, ctx.session.as_ref(), Duration::ZERO).await.map_err(|e| McpError::invalid_params(e.message, None))?;
                 let res = match r {
-                    Ok(r) => Self::task_call_result(r.result),
+                    Ok(r) => Self::task_call_result(&r.ticket, r.result),
                     Err(_) => return Ok(GetTaskResult::new(DetailedTask::new(task, TaskPayload::Working))),
                 };
                 let obj = serde_json::to_value(res).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
@@ -889,6 +896,22 @@ impl ServerHandler for McpServer {
                 return Ok(ReadResourceResult::new(vec![ResourceContents::text(skill_md(s), uri).with_mime_type("text/markdown")]).into());
             }
         }
+        if let Some(chunk) = uri.strip_prefix("emcp-task://chunk/") {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let (ticket, offset) = chunk.split_once('/').ok_or_else(|| McpError::invalid_params("expected a ticket and byte offset", None))?;
+            let offset = offset.parse::<u64>().map_err(|_| McpError::invalid_params("invalid byte offset", None))?;
+            let ctx = self.context(&meta_of(&context, None), &context).map_err(|e| McpError::invalid_params(e.message, None))?;
+            let (bytes, total) = self.rt.tasks.spill_chunk(ticket, &ctx.principal().subject, ctx.session.as_ref(), offset).await
+                .map_err(|e| match e.code.as_str() {
+                    "NOT_FOUND" => McpError::resource_not_found(e.message, None),
+                    "INVALID_INPUT" => McpError::invalid_params(e.message, None),
+                    _ => McpError::internal_error("task result read failed", None),
+                })?;
+            let end = offset + bytes.len() as u64;
+            let next_uri = (end < total).then(|| spill_chunk_uri(ticket, end));
+            let body = json!({"offset": offset, "total_bytes": total, "data": STANDARD.encode(bytes), "next_uri": next_uri});
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(body.to_string(), uri).with_mime_type("application/json")]).into());
+        }
         if let Some(x) = self.rt.resources.iter().find(|x| x.uri == uri) {
             return Ok(ReadResourceResult::new(vec![ResourceContents::text((x.read)(), uri).with_mime_type(x.mime)]).into());
         }
@@ -904,7 +927,13 @@ impl ServerHandler for McpServer {
                     }
                 })?;
             let body = match result {
-                Ok(done) => serde_json::to_string(&done),
+                Ok(done) => {
+                    let mut body = serde_json::to_value(&done).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    if matches!(done.result, Some(TaskOutcome::Spilled(_))) {
+                        body["chunk_uri"] = json!(spill_chunk_uri(ticket, 0));
+                    }
+                    serde_json::to_string(&body)
+                },
                 Err(working) => serde_json::to_string(&working),
             }.map_err(|e| McpError::internal_error(e.to_string(), None))?;
             return Ok(ReadResourceResult::new(vec![ResourceContents::text(body, uri).with_mime_type("application/json")]).into());
