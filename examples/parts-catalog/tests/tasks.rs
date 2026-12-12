@@ -150,8 +150,9 @@ async fn mcp_spilled_result_has_resource_link_and_summary() {
     let res = &done["result"];
     assert!(res["structuredContent"]["spill"]["path"].is_string(), "{res}");
     let kinds: Vec<&str> = res["content"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect();
-    assert_eq!(kinds, vec!["resource_link", "text"]);
+    assert_eq!(kinds, vec!["resource_link", "text", "resource_link"]);
     assert!(res["content"][0]["uri"].as_str().unwrap().starts_with("file:///"));
+    assert_eq!(res["content"][2]["uri"], format!("emcp-task://chunk/{}/0", r["taskId"].as_str().unwrap()));
 }
 
 emcp_testkit::backend_cases!(mcp_client_without_tasks_gets_the_result_inline);
