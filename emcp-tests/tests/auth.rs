@@ -53,7 +53,7 @@ impl Handler for Job {
     const COMPLETION: Completion = Completion::LongRunning;
     const SESSION: SessionUse = SessionUse::None;
     async fn call(&self, ctx: &RequestContext, input: Value) -> AppResult<Value> {
-        if let Some(payload) = input.get("payload") { return Ok(payload.clone()); }
+        if input["large"] == true { return Ok(json!("é€".repeat(40_000))); }
         Ok(json!({"key":ctx.user_key("doc")}))
     }
 }
@@ -684,7 +684,7 @@ emcp_testkit::backend_cases!(remote_spill_chunks_are_bounded_and_owner_scoped);
 async fn remote_spill_chunks_are_bounded_and_owner_scoped() {
     let issuer = Issuer::start().await;
     let cfg = TestConfig::default().yaml(&format!(
-        "server: {{mcp: {{session_mode: stateless}}}}\nauth: {{enabled: true, issuer: {}, audience: {RESOURCE}}}\ntasks: {{spill: {{threshold_bytes: 1024}}}}", issuer.url));
+        "auth: {{enabled: true, issuer: {}, audience: {RESOURCE}}}\ntasks: {{spill: {{threshold_bytes: 1024}}}}", issuer.url));
     let server = TestServer::start(app(), cfg.clone()).await;
     let mut claims = issuer.claims();
     let alice = format!("Bearer {}", issuer.sign("test", &claims));
@@ -694,8 +694,8 @@ async fn remote_spill_chunks_are_bounded_and_owner_scoped() {
     let client = server.mcp_with_headers(&headers).await;
     let payload = json!("é€".repeat(40_000));
     let expected = serde_json::to_vec(&payload).unwrap();
-    let call = client.call("job", json!({"payload": payload}), Default::default()).await;
-    let ticket = call["taskId"].as_str().unwrap();
+    let call = client.call("job", json!({"large": true}), Default::default()).await;
+    let ticket = call["taskId"].as_str().unwrap_or_else(|| panic!("expected a native task: {call}"));
     let task = client.task_result(ticket).await;
     let first = format!("emcp-task://chunk/{ticket}/0");
     assert!(task["result"]["content"].as_array().unwrap().iter().any(|item| item["uri"] == first),
