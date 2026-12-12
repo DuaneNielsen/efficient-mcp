@@ -1135,6 +1135,16 @@ impl Store {
         self.read(move |c,_| c.one("SELECT body FROM emcp_task_spills WHERE ticket=?1",binds![ticket],|r|r.get(0)).map_err(db_err)).await
     }
 
+    /// PostgreSQL BYTEA ranges are one-based and use 32-bit indices.
+    pub(crate) async fn task_spill_slice(&self, ticket: &str, offset: u64, length: usize) -> AppResult<Vec<u8>> {
+        let start = i32::try_from(offset + 1).map_err(AppError::internal)?;
+        let ticket = ticket.to_owned();
+        self.read(move |c, _| {
+            c.one("SELECT substring(body, CAST(?2 AS INTEGER), CAST(?3 AS INTEGER)) FROM emcp_task_spills WHERE ticket=?1",
+                binds![ticket, i64::from(start), length as i64], |row| row.get(0)).map_err(db_err)
+        }).await
+    }
+
     /// Deletes expired rows (any owner); returns their spill files.
     pub(crate) async fn task_sweep(&self, now_ms: i64) -> AppResult<Vec<String>> {
         self.write(move |w| {

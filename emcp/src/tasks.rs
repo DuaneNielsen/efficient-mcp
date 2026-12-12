@@ -365,6 +365,59 @@ impl Tasks {
         }
     }
 
+    /// Read at most one chunk. Local completion can precede the asynchronous database save.
+    pub(crate) async fn spill_chunk(&self, ticket: &str, subject: &str, session: Option<&SessionId>, offset: u64) -> AppResult<(Vec<u8>, u64)> {
+        const CHUNK_BYTES: u64 = 64 * 1024;
+        let local = {
+            let map = self.inner.map.lock().unwrap();
+            match map.get(ticket) {
+                Some(entry) => {
+                    if entry.subject != subject || entry.session.as_ref() != session || entry.expires_at.is_some_and(|t| t <= SystemTime::now()) {
+                        return Err(Self::not_found(ticket));
+                    }
+                    let Some(TaskOutcome::Spilled(spill)) = &entry.result else { return Err(Self::not_found(ticket)) };
+                    Some((spill.path.clone(), spill.bytes))
+                }
+                None => None,
+            }
+        };
+        let (path, total) = match local {
+            Some((path, bytes)) => (Some(path), bytes),
+            None => {
+                let row = self.inner.store.task_load(ticket).await?.ok_or_else(|| Self::not_found(ticket))?;
+                // Legacy rows have no recorded owner to authorize a remote download.
+                if row.owner_subject.as_deref() != Some(subject) || !Self::row_visible(&row, subject, session)
+                    || row.expires_ms.is_some_and(|t| t <= to_ms(SystemTime::now())) {
+                    return Err(Self::not_found(ticket));
+                }
+                let Some(TaskOutcome::Spilled(spill)) = row.outcome.as_deref().and_then(Self::outcome_of) else {
+                    return Err(Self::not_found(ticket));
+                };
+                ((!self.inner.store.is_postgres()).then_some(spill.path), spill.bytes)
+            }
+        };
+        if offset >= total {
+            return Err(AppError::invalid_input("chunk offset is outside the result"));
+        }
+        let length = (total - offset).min(CHUNK_BYTES) as usize;
+        let bytes = if let Some(path) = path {
+            tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = std::fs::File::open(path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut bytes = vec![0; length];
+                file.read_exact(&mut bytes)?;
+                Ok(bytes)
+            }).await.map_err(AppError::internal)?.map_err(AppError::internal)?
+        } else {
+            self.inner.store.task_spill_slice(ticket, offset, length).await?
+        };
+        if bytes.len() != length {
+            return Err(AppError::unavailable("incomplete task result chunk"));
+        }
+        Ok((bytes, total))
+    }
+
     fn sweep(&self) {
         let now = SystemTime::now();
         let mut m = self.inner.map.lock().unwrap();

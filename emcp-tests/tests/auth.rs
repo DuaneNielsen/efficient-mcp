@@ -701,6 +701,13 @@ async fn remote_spill_chunks_are_bounded_and_owner_scoped() {
     assert!(task["result"]["content"].as_array().unwrap().iter().any(|item| item["uri"] == first),
         "spilled task must advertise a remotely readable first chunk");
 
+    let live = client.read_resource(&first).await;
+    let live_chunk: Value = serde_json::from_str(live["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(live_chunk["total_bytes"], expected.len());
+    assert_eq!(live_chunk["next_uri"], format!("emcp-task://chunk/{ticket}/65536"));
+    let past_end = format!("emcp-task://chunk/{ticket}/{}", expected.len());
+    assert_eq!(client.read_resource(&past_end).await["error"]["code"], -32602);
+
     let db = server.db();
     server.stop().await;
     let reader = TestServer::start_with_db(app(), db, cfg).await;
