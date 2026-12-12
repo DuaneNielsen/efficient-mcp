@@ -224,9 +224,83 @@ pub(crate) fn record_tool_size(span: &tracing::Span, payload: &impl serde::Seria
     }
 }
 
-/// Marks `span` with OpenTelemetry `ERROR` status so exported OTLP spans reflect failures.
-pub(crate) fn record_error(span: &tracing::Span, err: &crate::error::AppError) {
-    span.set_status(opentelemetry::trace::Status::error(err.message.clone()));
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestOutcome {
+    Ok,
+    Refused,
+    Failed,
+}
+
+impl RequestOutcome {
+    pub(crate) fn from_status(status: http::StatusCode) -> Self {
+        if status.is_server_error() {
+            Self::Failed
+        } else if status.is_client_error() {
+            Self::Refused
+        } else {
+            Self::Ok
+        }
+    }
+
+    // Persisted task envelopes store the public error kind name.
+    pub(crate) fn from_error_kind(kind: &str) -> Self {
+        match kind {
+            "InvalidInput" | "NotFound" | "Conflict" | "SchemaViolation" | "LinkTargetMissing" | "LinkCycle" | "Domain" => Self::Refused,
+            _ => Self::Failed,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub(crate) fn record(self, span: &tracing::Span, message: &str) {
+        span.record("outcome", self.as_str());
+        if self == Self::Failed {
+            span.set_status(opentelemetry::trace::Status::error(message.to_owned()));
+        }
+    }
+}
+
+pub(crate) fn record_error(span: &tracing::Span, err: &crate::error::AppError) -> RequestOutcome {
+    let outcome = RequestOutcome::from_status(err.http_status());
+    outcome.record(span, &err.message);
+    outcome
+}
+
+pub(crate) struct RequestLog<'a> {
+    pub protocol: &'a str,
+    pub handler: &'a str,
+    pub session: Option<&'a str>,
+    pub status: Option<u16>,
+    pub request_id: &'a str,
+    pub correlation_id: Option<&'a str>,
+    pub trace_id: Option<&'a str>,
+    pub duration_ms: u64,
+}
+
+impl RequestLog<'_> {
+    pub fn emit(self, span: &tracing::Span, outcome: RequestOutcome, error_code: Option<&str>) {
+        span.record("outcome", outcome.as_str());
+        macro_rules! log {
+            ($level:expr) => {
+                tracing::event!(target: "emcp", parent: span, $level, event = "request",
+                    protocol = self.protocol, handler = self.handler, session = self.session.unwrap_or(""),
+                    status = self.status, outcome = outcome.as_str(), error_code,
+                    request_id = self.request_id, correlation_id = self.correlation_id.unwrap_or(""),
+                    trace_id = self.trace_id.unwrap_or(""), duration_ms = self.duration_ms, "request")
+            };
+        }
+        if outcome == RequestOutcome::Failed {
+            log!(tracing::Level::WARN);
+        } else {
+            log!(tracing::Level::INFO);
+        }
+    }
 }
 
 /// The meter for application and framework instruments.

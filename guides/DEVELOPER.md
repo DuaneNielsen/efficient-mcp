@@ -475,8 +475,14 @@ descriptions. They are listed as MCP resources and read at `skill://<name>/SKILL
   completion lines carrying `trace_id`, `request_id`, and `correlation_id`); spans and metrics go
   over OTLP/HTTP when `telemetry.otlp.endpoint` is set. A supplied `traceparent` becomes the parent;
   none is made up.
-- Whenever a REST, MCP, or HTTP hook handler returns `Err(...)`, `emcp` automatically marks the
-  request and handler OTLP spans with OpenTelemetry `ERROR` status (`Status::error`).
+- Request completion logs and spans carry `outcome`. A successful call records `ok`. A caller
+  mistake or business-rule refusal records `refused` at INFO, with its application error code
+  when available. An unavailable dependency or internal failure records `failed` at WARN and
+  sets the OpenTelemetry span status to ERROR. Handler spans use the same outcomes.
+- For endpoint health, alert on `outcome="failed"` or on the rate of `emcp.request.errors`.
+  Track caller mistakes separately with `emcp.request.refusals`. Both counters group framework
+  error responses by application code and appear in OTLP metrics and periodic metric snapshots.
+  The same rule applies on REST and MCP, including when MCP delivers a tool error over HTTP 200.
 - The integer `response_bytes` on an MCP `emcp.handler` span measures the UTF-8 length of the
   compact JSON handler result or application error envelope, before MCP adds its protocol framing.
   On a REST `emcp.request` span it measures the HTTP response body. Streaming custom routes count

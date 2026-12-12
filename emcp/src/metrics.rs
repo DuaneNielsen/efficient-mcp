@@ -17,6 +17,7 @@ pub(crate) struct Counters {
     pub requests: AtomicU64,
     pub request_duration_ms_sum: AtomicU64,
     pub request_errors: Mutex<BTreeMap<String, u64>>,
+    pub request_refusals: Mutex<BTreeMap<String, u64>>,
     pub cache_hits: AtomicU64,
     pub cache_misses: AtomicU64,
     pub cache_bytes: AtomicI64,
@@ -34,9 +35,6 @@ pub(crate) struct Counters {
 }
 
 impl Counters {
-    pub(crate) fn error(&self, code: &str) {
-        *self.request_errors.lock().unwrap().entry(code.to_string()).or_default() += 1;
-    }
     pub(crate) fn webhook(&self, outcome: &str) {
         *self.webhooks_posts.lock().unwrap().entry(outcome.to_string()).or_default() += 1;
     }
@@ -44,6 +42,7 @@ impl Counters {
         json!({
             "emcp.request.count": self.requests.load(Relaxed),
             "emcp.request.duration_ms_sum": self.request_duration_ms_sum.load(Relaxed),
+            "emcp.request.refusals": *self.request_refusals.lock().unwrap(),
             "emcp.request.errors": *self.request_errors.lock().unwrap(),
             "emcp.process.rss_bytes": rss_bytes(),
             "emcp.process.rss_peak_bytes": rss_peak_bytes(),
