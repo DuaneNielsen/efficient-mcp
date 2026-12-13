@@ -208,6 +208,7 @@ pub struct AppBuilder {
     deliver: Option<Arc<ErasedDeliver>>,
     lifecycle: Option<Arc<dyn ErasedLifecycle>>,
     config: Option<AppConfigDecl>,
+    instructions: Option<String>,
     skills: Vec<Skill>,
     resources: Vec<Resource>,
     telemetry_fields: Vec<&'static str>,
@@ -230,6 +231,7 @@ pub struct App {
     pub(crate) deliver: Option<Arc<ErasedDeliver>>,
     pub(crate) lifecycle: Option<Arc<dyn ErasedLifecycle>>,
     pub(crate) config: Option<AppConfigDecl>,
+    pub(crate) instructions: Option<String>,
     pub(crate) skills: Arc<Vec<Skill>>,
     pub(crate) resources: Arc<Vec<Resource>>,
     pub(crate) telemetry_fields: Arc<Vec<&'static str>>,
@@ -327,6 +329,7 @@ impl AppBuilder {
             deliver: None,
             lifecycle: None,
             config: None,
+            instructions: None,
             skills: vec![],
             resources: vec![],
             telemetry_fields: vec![],
@@ -522,6 +525,13 @@ impl AppBuilder {
         self
     }
 
+    /// Send server-wide guidance to MCP clients in the `initialize` result.
+    /// The field is omitted by default.
+    pub fn instructions(mut self, text: impl Into<String>) -> Self {
+        self.instructions = Some(text.into());
+        self
+    }
+
     pub fn skill(mut self, s: Skill) -> Self {
         self.skills.push(s);
         self
@@ -645,6 +655,7 @@ impl AppBuilder {
             deliver: self.deliver,
             lifecycle: self.lifecycle,
             config: self.config,
+            instructions: self.instructions,
             skills: Arc::new(self.skills),
             resources: Arc::new(self.resources),
             telemetry_fields: Arc::new(self.telemetry_fields),

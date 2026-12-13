@@ -448,8 +448,14 @@ let outcome = ctx
 
 ## 8. Skills
 
-Agent instructions go in `.skill(Skill { name (kebab-case), summary, body (Markdown) })`, not in tool
-descriptions. They are listed as MCP resources and read at `skill://<name>/SKILL.md`.
+Use `AppBuilder::instructions` to tell an MCP client where to start. For example,
+`.instructions("Call list_notes first, then pass a note ID to read_note.")` sends that
+text in `InitializeResult.instructions` during the MCP handshake. The method accepts
+a string literal or an owned `String`. If you omit the call, the JSON field is absent.
+
+For longer workflows, register `.skill(Skill { name, summary, body })` with a kebab-case
+name and a Markdown body. Clients can discover each skill as an MCP resource and read
+it at `skill://<name>/SKILL.md`.
 
 ## 9. Configuration and lifecycle
 

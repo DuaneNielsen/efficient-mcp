@@ -12,6 +12,22 @@ fn id(name: &'static str) -> AppIdentity {
     AppIdentity { name, version: "0.0.1", env_prefix: "T", config_file: "t.yaml", data_dir: "./data" }
 }
 
+emcp_testkit::backend_cases!(initialize_includes_only_configured_instructions);
+async fn initialize_includes_only_configured_instructions() {
+    let plain = AppBuilder::new(id("plain")).build().unwrap();
+    let server = TestServer::start(plain, TestConfig::default()).await;
+    let init = server.mcp(None).await.server_info;
+    assert!(init.get("instructions").is_none(), "{init}");
+    server.stop().await;
+
+    let guide = "Start with `list_notes`.\nThen read a note by ID.";
+    let app = AppBuilder::new(id("guided")).instructions(guide.to_owned()).build().unwrap();
+    let server = TestServer::start(app, TestConfig::default()).await;
+    let init = server.mcp(None).await.server_info;
+    assert_eq!(init["instructions"], guide);
+    server.stop().await;
+}
+
 fn note_type(strict: bool) -> DocumentType {
     let schema = if strict {
         json!({"type": "object", "required": ["text", "level"], "properties": {"text": {"type": "string"}, "level": {"type": "integer"}}})
