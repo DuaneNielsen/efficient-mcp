@@ -800,7 +800,9 @@ fn meta_of(ctx: &McpContext<RoleServer>, extra: Option<&Map<String, Value>>) -> 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         let caps = ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build();
-        ServerConfig::new(caps).with_server_info(Implementation::new(self.rt.identity.name, self.rt.identity.version))
+        let mut config = ServerConfig::new(caps).with_server_info(Implementation::new(self.rt.identity.name, self.rt.identity.version));
+        config.instructions = self.rt.instructions.clone();
+        config
     }
 
     async fn list_tools(&self, _r: Option<PaginatedRequestParams>, _c: McpContext<RoleServer>) -> Result<ListToolsResult, McpError> {
