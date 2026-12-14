@@ -77,6 +77,17 @@ pub trait Handler: Send + Sync + 'static {
         Self::REST_SUCCESS_STATUS
     }
     fn call(&self, ctx: &RequestContext, input: Self::Input) -> impl Future<Output = AppResult<Self::Output>> + Send;
+    /// A JSON Schema served verbatim as this handler's input schema (MCP `inputSchema`, REST
+    /// registry), instead of the one derived from `Input`. The derived schema always carries
+    /// schemars' `$schema` and `title` root keys; a handler that mirrors an existing tool
+    /// catalogue byte for byte supplies its own here. Defaults to the derived schema.
+    fn raw_input_schema() -> Option<Value> {
+        None
+    }
+    /// Like [`Self::raw_input_schema`], for the output schema.
+    fn raw_output_schema() -> Option<Value> {
+        None
+    }
     /// Summary returned with a spilled long-running result (for example a count).
     fn summarize(&self, _output: &Self::Output) -> Value {
         Value::Null
@@ -196,8 +207,8 @@ impl Entry {
             success_status: if H::REST_SUCCESS_STATUS.is_success() && H::REST_SUCCESS_STATUS != http::StatusCode::ACCEPTED { H::REST_SUCCESS_STATUS } else { http::StatusCode::OK },
             rest_route,
             tool_name,
-            input_schema: schema_of::<H::Input>(),
-            output_schema: schema_of::<H::Output>(),
+            input_schema: H::raw_input_schema().unwrap_or_else(schema_of::<H::Input>),
+            output_schema: H::raw_output_schema().unwrap_or_else(schema_of::<H::Output>),
             erased: Arc::new(Erased { h: h.clone(), slot: slot.clone() }),
             typed: h,
             slot,
