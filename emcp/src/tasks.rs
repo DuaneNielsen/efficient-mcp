@@ -61,7 +61,7 @@ fn from_ms(ms: i64) -> SystemTime {
 
 enum Persist {
     Create(TaskRow, oneshot::Sender<AppResult<()>>),
-    Save(TaskRow),
+    Save(TaskRow, watch::Sender<Option<AppResult<()>>>),
     Flush(oneshot::Sender<()>),
 }
 
@@ -126,6 +126,7 @@ struct TaskEntry {
     result: Option<TaskOutcome>,
     spill_path: Option<PathBuf>,
     abort: Option<tokio::task::AbortHandle>,
+    saved: Option<watch::Receiver<Option<AppResult<()>>>>,
 }
 
 pub(crate) struct TasksInner {
@@ -212,10 +213,12 @@ impl Tasks {
                         Persist::Create(r, ack) => {
                             let _ = ack.send(store.task_save(r).await);
                         }
-                        Persist::Save(r) => {
-                            if let Err(e) = store.task_save(r).await {
+                        Persist::Save(r, ack) => {
+                            let result = store.task_save(r).await;
+                            if let Err(e) = &result {
                                 tracing::warn!(target: "emcp", error = %e.message, "task record not saved");
                             }
+                            ack.send_replace(Some(result));
                         }
                         Persist::Flush(done) => {
                             let _ = done.send(());
@@ -282,8 +285,10 @@ impl Tasks {
             owner_subject: Some(e.subject.clone()),
         }
     }
-    fn persist(&self, row: TaskRow) {
-        let _ = self.inner.persist_tx.send(Persist::Save(row));
+    fn persist(&self, ticket: &str, e: &mut TaskEntry) {
+        let (ack, saved) = watch::channel(None);
+        e.saved = Some(saved);
+        let _ = self.inner.persist_tx.send(Persist::Save(self.row_of(ticket, e), ack));
     }
 
     fn outcome_of(s: &str) -> Option<TaskOutcome> {
@@ -450,7 +455,7 @@ impl Tasks {
                 return Err(AppError::unavailable("too many working tasks").with_details(json!({"max_active": self.inner.max_active})));
             }
             let now = SystemTime::now();
-            let entry = TaskEntry { subject: ctx.principal().subject.clone(), session: ctx.session.clone(), state: tx, created_at: now, updated_at: now, expires_at: None, result: None, spill_path: None, abort: None };
+            let entry = TaskEntry { subject: ctx.principal().subject.clone(), session: ctx.session.clone(), state: tx, created_at: now, updated_at: now, expires_at: None, result: None, spill_path: None, abort: None, saved: None };
             self.inner.persist_tx.send(Persist::Create(self.row_of(&ticket, &entry), ack))
                 .map_err(|_| AppError::unavailable("task writer stopped"))?;
             m.insert(ticket.clone(), entry);
@@ -561,7 +566,7 @@ impl Tasks {
         e.abort = None;
         e.state.send_replace(state);
         self.inner.counters.tasks_active.fetch_sub(1, Ordering::Relaxed);
-        self.persist(self.row_of(ticket, e));
+        self.persist(ticket, e);
     }
 
     fn lookup<'a>(m: &'a mut HashMap<TaskId, TaskEntry>, ticket: &str, subject: &str, session: Option<&SessionId>) -> AppResult<&'a mut TaskEntry> {
@@ -601,13 +606,23 @@ impl Tasks {
         };
         let wait = wait.min(self.inner.wait_max);
         let _ = tokio::time::timeout(wait, rx.wait_for(|s| s.is_terminal())).await;
-        let mut m = self.inner.map.lock().unwrap();
-        let e = Self::lookup(&mut m, ticket, subject, session)?;
-        let st = *e.state.borrow();
-        if !st.is_terminal() {
-            return Ok(Err(Self::status_of(ticket, e)));
+        // A caller can immediately hand the ticket to another replica. Wait for
+        // this ticket's terminal write without holding the map across an await.
+        let (result, saved) = {
+            let mut m = self.inner.map.lock().unwrap();
+            let e = Self::lookup(&mut m, ticket, subject, session)?;
+            let st = *e.state.borrow();
+            if !st.is_terminal() {
+                return Ok(Err(Self::status_of(ticket, e)));
+            }
+            (TaskResult { ticket: ticket.to_string(), status: st, result: e.result.clone() }, e.saved.clone())
+        };
+        if let Some(mut saved) = saved {
+            let status = saved.wait_for(Option::is_some).await
+                .map_err(|_| AppError::unavailable("task writer stopped"))?;
+            status.as_ref().unwrap().clone()?;
         }
-        Ok(Ok(TaskResult { ticket: ticket.to_string(), status: st, result: e.result.clone() }))
+        Ok(Ok(result))
     }
 
     /// Cooperative cancel: the future is dropped at its next await.
@@ -623,7 +638,7 @@ impl Tasks {
             e.expires_at = Some(now + self.inner.retention);
             e.state.send_replace(TaskState::Cancelled);
             self.inner.counters.tasks_active.fetch_sub(1, Ordering::Relaxed);
-            self.persist(self.row_of(ticket, e));
+            self.persist(ticket, e);
         }
         Ok(Self::status_of(ticket, e))
     }
