@@ -765,6 +765,7 @@ async fn marketplace_publication_and_live_catalog() {
         .marketplace(
             Marketplace::from_directory(&root)
                 .visibility(visibility)
+                .public_origin("https://plugins.example")
                 .publish_scope("write"),
         )
         .build()
@@ -806,6 +807,57 @@ async fn marketplace_publication_and_live_catalog() {
     .unwrap();
     std::fs::write(general.join("helper.py"), "print(42)").unwrap();
     assert_eq!(list().await["plugins"][1]["name"], "helper");
+    let archive = "/marketplace/archives/demo/1.0.0.zip";
+    let bundle = "/marketplace/bundle.zip";
+    for endpoint in [archive, bundle, "/marketplace/archives/helper/1.0.0.zip"] {
+        let res = http
+            .get(format!("{}{endpoint}", s.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-type"], "application/zip");
+        assert!(res.bytes().await.unwrap().starts_with(b"PK"));
+    }
+    for name in ["1.2.3.zip", "1.0.0"] {
+        let res = http
+            .get(format!("{}/marketplace/archives/demo/{name}", s.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+    }
+    for target in ["claude", "antigravity"] {
+        let info = http
+            .get(format!(
+                "{}/marketplace/{target}/marketplace.json",
+                s.base_url
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let src = &info["plugins"][0]["source"];
+        assert_eq!(src["url"], format!("https://plugins.example{archive}"));
+        let data = http
+            .get(format!("{}{archive}", s.base_url))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &data);
+        assert_eq!(
+            src["sha256"],
+            hash.as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+    }
     std::fs::remove_dir_all(general).unwrap();
     let path = "/marketplace/plugins/demo/1.0.0";
     let url = format!("{}{path}", s.base_url);
@@ -867,7 +919,14 @@ async fn marketplace_publication_and_live_catalog() {
         TestConfig::default().yaml(&cfg),
     )
     .await;
-    for endpoint in ["/marketplace/marketplace.json", path] {
+    for endpoint in [
+        "/marketplace/marketplace.json",
+        path,
+        archive,
+        bundle,
+        "/marketplace/claude/marketplace.json",
+        "/marketplace/antigravity/marketplace.json",
+    ] {
         let url = format!("{}{endpoint}", s.base_url);
         assert_eq!(http.get(&url).send().await.unwrap().status(), 401);
         assert_eq!(

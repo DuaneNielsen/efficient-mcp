@@ -62,3 +62,86 @@ curl -f -X PUT -H "Authorization: Bearer $TOKEN" --data-binary @hello.zip \
 A successful upload returns 201. The manifest must match the URL. A conflicting
 version returns 409, including when two publishers race. The server never runs
 a plugin during publication.
+
+## Install from a bundle
+
+For a clean, local installation of the example, download a snapshot and extract
+it into a fresh directory. Use a persistent path if the client retains it as
+a marketplace. For private catalogs add an Authorization header to curl.
+
+```sh
+curl -fo bundle.zip http://127.0.0.1:8080/marketplace/bundle.zip
+unzip bundle.zip -d bundle
+
+# Claude Code
+claude plugin marketplace add "$PWD/bundle"
+claude plugin install hello@plugin-market
+
+# Codex
+codex plugin marketplace add "$PWD/bundle"
+codex plugin add hello@plugin-market
+
+# Antigravity
+agy plugin validate "$PWD/bundle/plugins/hello" --strict
+agy plugin install "$PWD/bundle/plugins/hello"
+```
+
+The marketplace name comes from the application identity. The bundle includes
+the highest SemVer for each name (including prereleases), a Claude Code
+marketplace, and a Codex marketplace. Use the individual archive to pin a version.
+An installed copy does not track changes on the server. Download a fresh copy
+and update through your client when you need another version.
+
+```sh
+curl -fo hello.zip http://127.0.0.1:8080/marketplace/archives/hello/1.0.0.zip
+agy plugin validate hello.zip --strict
+```
+
+## What travels with a plugin
+
+Author the plugin once using the standard Claude Code layout. The individual
+archive and the bundle preserve the source files and add missing
+`.codex-plugin/plugin.json` and `.antigravity-plugin/plugin.json` manifests.
+The original download endpoint still serves the source alone.
+Use the standard `skills/<name>/SKILL.md` layout. To ship a helper with the
+example, add a file such as `plugins/hello/scripts/hello.py` before downloading.
+
+| Component | Claude Code | Codex | Antigravity |
+| --- | --- | --- | --- |
+| Standard skills | Native discovery | Generated skills path | Native discovery |
+| Helper scripts | Included | Included | Included |
+| CLI files | Included | Included | Included |
+| Claude-specific hooks | Original configuration | No translation | No translation |
+| Inline Claude MCP server configuration | Original configuration | No translation | No translation |
+
+Files that a client auto-discovers, such as hook files or `.mcp.json`, can
+still take effect. Inspect them before installation. The server does not
+execute helpers, install runtimes, modify PATH, or reconcile different hook or
+MCP schemas. Supply client-specific manifests where necessary and validate
+them in each target client. An override must match the source name and version.
+Executable bits are preserved in the archive. Some extractors drop them.
+
+Use the bundle for clients that need a local marketplace, including Codex.
+When the service has a stable public HTTPS origin, set
+`.public_origin("https://plugins.example")` to enable native catalogs at
+`/marketplace/claude/marketplace.json` and `/marketplace/antigravity/marketplace.json`.
+Each references the versioned archive with a SHA-256 digest. The server uses
+only the configured origin. Use the authenticated curl flow if the client
+cannot supply credentials on both catalog and archive requests.
+
+A local install check used Claude Code 2.1.348, Codex CLI 0.177.4 and
+Antigravity 1.5.31. A separate fixture with a SessionStart hook and a stdio
+server in Claude layout produced these results.
+
+* Claude Code validation identified both components. Third-party directory
+  submission has extra requirements beyond local installation.
+* Codex installed both files. Its [plugin layout](https://developers.openai.com/codex/plugins/build)
+  includes `hooks/hooks.json` and `.mcp.json`. Verify each event and server
+  with the client before relying on it. File presence alone does not prove execution.
+* Antigravity strict validation warned that neither file would load.
+  Use root `hooks.json` and `mcp_config.json` with
+  [Antigravity's schemas](https://antigravity.google/docs/build-plugins/).
+
+Bundles are limited to 64 MiB and 4,096 plugin files including generated
+manifests. Use individual archives for larger catalogs. Check the generic
+catalog entry’s `warnings` array before installing a cross-client package.

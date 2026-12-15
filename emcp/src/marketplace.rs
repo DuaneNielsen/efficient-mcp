@@ -1,4 +1,5 @@
 //! File-backed plugin marketplace. Each request sees newly published packages.
+mod archives;
 mod package;
 use crate::{Principal, runtime::Runtime};
 use axum::{
@@ -35,6 +36,7 @@ pub enum Visibility {
 #[derive(Clone)]
 pub struct Marketplace {
     root: PathBuf,
+    origin: Option<String>,
     visibility: Visibility,
     publish_scope: Option<String>,
 }
@@ -45,6 +47,8 @@ struct Manifest {
     version: String,
     #[serde(default)]
     description: String,
+    #[serde(skip)]
+    warnings: Vec<String>,
 }
 
 fn io_error(_: std::io::Error) -> Status {
@@ -53,6 +57,17 @@ fn io_error(_: std::io::Error) -> Status {
 
 impl Marketplace {
     pub(crate) fn validate(&self, auth_enabled: bool) -> Result<(), &'static str> {
+        if let Some(origin) = &self.origin {
+            if !url::Url::parse(origin).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.origin().ascii_serialization()
+                        == origin.strip_suffix('/').unwrap_or(origin)
+            }) {
+                return Err(
+                    "marketplace public origin must be a canonical HTTPS origin without a path",
+                );
+            }
+        }
         if !auth_enabled
             && (self.visibility == Visibility::Authenticated || self.publish_scope.is_some())
         {
@@ -76,6 +91,7 @@ impl Marketplace {
     pub fn from_directory(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            origin: None,
             visibility: Visibility::Public,
             publish_scope: None,
         }
@@ -146,6 +162,8 @@ async fn catalog(State(rt): State<Arc<Runtime>>) -> Result<Json<Value>, Status> 
         .map(|(m, _)| {
             json!({
                 "name":m.name,"version":m.version,"description":m.description,
+                "warnings":m.warnings,
+                "archive":format!("/marketplace/archives/{}/{}.zip",m.name,m.version),
                 "download":format!("/marketplace/plugins/{}/{}",m.name,m.version)
             })
         })
@@ -157,23 +175,45 @@ async fn download(
     State(rt): State<Arc<Runtime>>,
     Params(key): Params<(String, String)>,
 ) -> Result<Response, Status> {
+    serve(rt, key, false).await
+}
+
+fn zip_response(filename: &str, bytes: Vec<u8>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/zip".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn serve(
+    rt: Arc<Runtime>,
+    key: (String, String),
+    portable: bool,
+) -> Result<Response, Status> {
     let market = rt.marketplace.clone().unwrap();
     tokio::task::spawn_blocking(move || {
-        let (_, path) = market.inventory()?.remove(&key).ok_or(Status::NOT_FOUND)?;
-        let package = Package::load(&path)?;
-        let m = package.manifest()?;
-        if (m.name, m.version) != key {
-            return Err(Status::CONFLICT);
-        }
-        let filename = format!("attachment; filename=\"{}-{}.zip\"", key.0, key.1);
-        Ok((
-            [
-                (header::CONTENT_TYPE, "application/zip".to_owned()),
-                (header::CONTENT_DISPOSITION, filename),
-            ],
+        let (m, path) = market.inventory()?.remove(&key).ok_or(Status::NOT_FOUND)?;
+        let package = if portable {
+            Package::portable(&path, &m)?
+        } else {
+            let package = Package::load(&path)?;
+            let m = package.manifest()?;
+            if (m.name, m.version) != key {
+                return Err(Status::CONFLICT);
+            }
+            package
+        };
+        Ok(zip_response(
+            &format!("{}-{}.zip", key.0, key.1),
             package.zip()?,
-        )
-            .into_response())
+        ))
     })
     .await
     .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
@@ -247,6 +287,15 @@ pub(crate) fn routes(rt: &Arc<Runtime>, market: &Marketplace) -> Router<Arc<Runt
     let path = "/marketplace/plugins/{name}/{version}";
     let mut routes = Router::new()
         .route("/marketplace/marketplace.json", get(catalog))
+        .route(
+            "/marketplace/archives/{name}/{file}",
+            get(archives::archive),
+        )
+        .route("/marketplace/bundle.zip", get(archives::bundle))
+        .route(
+            "/marketplace/{target}/marketplace.json",
+            get(archives::native),
+        )
         .route(path, get(download));
     if market.visibility == Visibility::Authenticated {
         routes = protect(routes);
@@ -285,5 +334,80 @@ mod tests {
             }
         }
         assert_eq!(market.inventory().err(), Some(Status::CONFLICT));
+    }
+    #[test]
+    fn marketplace_bundle_selects_latest_and_preserves_assets() {
+        use std::io::{Cursor, Read};
+        let root = tempfile::tempdir().unwrap();
+        let market = Marketplace::from_directory(root.path());
+        for version in ["1.9.0", "1.10.0"] {
+            let p = root.path().join(version);
+            fs::create_dir_all(p.join(".claude-plugin")).unwrap();
+            fs::write(
+                p.join(".claude-plugin/plugin.json"),
+                json!({"name":"hello","version":version,"hooks":"./hooks.json"}).to_string(),
+            )
+            .unwrap();
+            fs::create_dir_all(p.join("skills/greet")).unwrap();
+            fs::write(p.join("skills/greet/SKILL.md"), "Hello").unwrap();
+            fs::write(p.join("binary"), [0, 255, 2]).unwrap();
+        }
+        assert!(
+            market
+                .clone()
+                .public_origin("http://example.org")
+                .validate(false)
+                .is_err()
+        );
+        assert!(
+            market
+                .inventory()
+                .unwrap()
+                .values()
+                .all(|(m, _)| m.warnings[0].contains("hooks"))
+        );
+        let bytes = market.bundle("demo").unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut read = |name: &str| {
+            let mut buf = vec![];
+            zip.by_name(name).unwrap().read_to_end(&mut buf).unwrap();
+            buf
+        };
+        for client in ["claude", "codex", "antigravity"] {
+            let manifest: Value = serde_json::from_slice(&read(&format!(
+                "plugins/hello/.{client}-plugin/plugin.json"
+            )))
+            .unwrap();
+            assert_eq!(manifest["version"], "1.10.0");
+            assert_eq!(manifest["name"], "hello");
+        }
+        assert_eq!(read("plugins/hello/binary"), [0, 255, 2]);
+        assert_eq!(read("plugins/hello/skills/greet/SKILL.md"), b"Hello");
+        for path in [
+            ".claude-plugin/marketplace.json",
+            ".agents/plugins/marketplace.json",
+        ] {
+            let catalog: Value = serde_json::from_slice(&read(path)).unwrap();
+            assert_eq!(catalog["plugins"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn marketplace_refuses_unsafe_archive_names_and_links() {
+        for path in [
+            "../escape",
+            "/absolute",
+            "data/../escape",
+            "bad\\name",
+            "C:/bad",
+        ] {
+            let mut package = Package::default();
+            package.files.insert(path.into(), (vec![], false));
+            assert!(Package::from_zip(&package.zip().unwrap()).is_err());
+        }
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+        zip.add_symlink("link", "../file", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        assert!(Package::from_zip(&zip.finish().unwrap().into_inner()).is_err());
     }
 }
