@@ -50,7 +50,7 @@ Start with [a minimal application](guides/DEVELOPER.md#2-a-minimal-application),
 | [subscriptions](guides/DEVELOPER.md#6-commit-hooks-subscriptions-webhooks) | `SubscriptionHandlers`, `ctx.notifier().emit(ctx, event)` | [Hooks, subscriptions, webhooks](guides/TESTER.md#8-hooks-subscriptions-webhooks) |
 | [webhooks](guides/DEVELOPER.md#6-commit-hooks-subscriptions-webhooks) | `ctx.webhooks().post(ctx, &WebhookTarget::new(url), &body)` | [Hooks, subscriptions, webhooks](guides/TESTER.md#8-hooks-subscriptions-webhooks) |
 | [long-running](guides/DEVELOPER.md#7-long-running-handlers) | `Completion::LongRunning`, `Handler::summarize`; `/_emcp/tasks/...`; MCP Tasks | [Long-running handlers and skills](guides/TESTER.md#9-long-running-handlers-and-skills) |
-| [skills](guides/DEVELOPER.md#8-skills) | `Skill`, served at `skill://<name>/SKILL.md` | [Long-running handlers and skills](guides/TESTER.md#9-long-running-handlers-and-skills) |
+| [skills](guides/DEVELOPER.md#8-skills) | [Optional SEP-2640](guides/skills.md) and `Skill`, served at `skill://<name>/SKILL.md` | [Long-running handlers and skills](guides/TESTER.md#9-long-running-handlers-and-skills) |
 | [config](guides/DEVELOPER.md#9-configuration-and-lifecycle) | YAML + `<P>__SECTION__KEY` env; `config_schema::<C>()`, `ctx.app_config::<C>()` | [Servers and databases](guides/TESTER.md#2-servers-and-databases) |
 | [telemetry](guides/DEVELOPER.md#10-telemetry) | `emcp::tracing` spans and events; `ctx.metrics().counter("app.x")` | [Telemetry](guides/TESTER.md#11-telemetry) |
 | [lifecycle](guides/DEVELOPER.md#9-configuration-and-lifecycle) | `AppLifecycle::{start, shutdown}`, `StartContext` | [Servers and databases](guides/TESTER.md#2-servers-and-databases) |

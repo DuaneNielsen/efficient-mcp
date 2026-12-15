@@ -41,6 +41,7 @@ mod handler;
 mod hooks;
 mod http_hooks;
 mod mcp;
+mod skills;
 mod mcp_access;
 mod metrics;
 mod notify;

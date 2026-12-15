@@ -524,11 +524,6 @@ fn object(v: &Value) -> Arc<Map<String, Value>> {
     })
 }
 
-fn skill_md(s: &crate::Skill) -> String {
-    let esc = |x: &str| serde_json::to_string(x).unwrap_or_default();
-    format!("---\nname: {}\ndescription: {}\n---\n\n{}", s.name, esc(s.summary), s.body)
-}
-
 /// Builds a successful MCP `CallToolResult` per MCP 2025-11-25:
 /// - JSON objects emit both `structuredContent` and text content via `CallToolResult::structured`.
 /// - Non-object values (arrays, primitives) emit clean JSON text without `structuredContent`
@@ -799,7 +794,10 @@ fn meta_of(ctx: &McpContext<RoleServer>, extra: Option<&Map<String, Value>>) -> 
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
-        let caps = ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build();
+        let mut caps = ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build();
+        if self.rt.skill_catalog.is_some() {
+            caps.extensions.get_or_insert_with(Default::default).insert(crate::skills::EXT.into(), Map::new());
+        }
         let mut config = ServerConfig::new(caps).with_server_info(Implementation::new(self.rt.identity.name, self.rt.identity.version));
         config.instructions = self.rt.instructions.clone();
         config
@@ -861,18 +859,26 @@ impl ServerHandler for McpServer {
         Ok(())
     }
 
+    async fn on_custom_request(&self, request: CustomRequest, _: McpContext<RoleServer>) -> Result<CustomResult, McpError> {
+        let Some(catalog) = &self.rt.skill_catalog else {
+            return Err(McpError::new(ErrorCode::METHOD_NOT_FOUND, request.method, None));
+        };
+        catalog.request(request, self.rt.auth.is_some())
+    }
+
     async fn list_resources(&self, _r: Option<PaginatedRequestParams>, _c: McpContext<RoleServer>) -> Result<ListResourcesResult, McpError> {
         let mut out = ListResourcesResult::default();
-        out.resources = self
-            .rt
-            .skills
-            .iter()
-            .map(|s| {
+        let skills = if let Some(catalog) = &self.rt.skill_catalog {
+            catalog.resources().collect::<Vec<_>>()
+        } else {
+            self.rt.skills.iter().map(|s| {
                 let mut r = Resource::new(format!("skill://{}/SKILL.md", s.name), s.name);
                 r.description = Some(s.summary.to_string());
                 r.mime_type = Some("text/markdown".into());
                 r
-            })
+            }).collect()
+        };
+        out.resources = skills.into_iter()
             .chain(self.rt.resources.iter().map(|x| {
                 let mut r = Resource::new(x.uri, x.name);
                 r.description = Some(x.description.to_string());
@@ -885,9 +891,13 @@ impl ServerHandler for McpServer {
 
     async fn read_resource(&self, request: ReadResourceRequestParams, context: McpContext<RoleServer>) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.as_str();
+        if let Some(content) = self.rt.skill_catalog.as_ref().and_then(|cat| cat.read(uri)) {
+            let scope = if self.rt.auth.is_some() { CacheScope::Private } else { CacheScope::Public };
+            return Ok(ReadResourceResult::new(vec![content]).with_ttl_ms(0).with_cache_scope(scope).into());
+        }
         if let Some(name) = uri.strip_prefix("skill://").and_then(|s| s.strip_suffix("/SKILL.md")) {
             if let Some(s) = self.rt.skills.iter().find(|s| s.name == name) {
-                return Ok(ReadResourceResult::new(vec![ResourceContents::text(skill_md(s), uri).with_mime_type("text/markdown")]).into());
+                return Ok(ReadResourceResult::new(vec![ResourceContents::text(crate::skills::skill_md(s), uri).with_mime_type("text/markdown")]).into());
             }
         }
         if let Some(chunk) = uri.strip_prefix("emcp-task://chunk/") {

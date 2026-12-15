@@ -456,6 +456,7 @@ a string literal or an owned `String`. If you omit the call, the JSON field is a
 For longer workflows, register `.skill(Skill { name, summary, body })` with a kebab-case
 name and a Markdown body. Clients can discover each skill as an MCP resource and read
 it at `skill://<name>/SKILL.md`.
+For opt-in discovery and multi-file directories, see [Skills over MCP](skills.md).
 
 ## 9. Configuration and lifecycle
 

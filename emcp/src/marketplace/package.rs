@@ -6,7 +6,7 @@ const MAX_FILES: usize = 512;
 const MANIFEST: &str = ".claude-plugin/plugin.json";
 
 #[derive(Default)]
-pub(super) struct Package {
+pub(crate) struct Package {
     pub files: BTreeMap<String, (Vec<u8>, bool)>,
     bytes: usize,
 }
@@ -106,7 +106,7 @@ impl Package {
         }
     }
 
-    pub fn manifest(&self) -> Result<Manifest, Status> {
+    pub(super) fn manifest(&self) -> Result<Manifest, Status> {
         let (bytes, _) = self.files.get(MANIFEST).ok_or(Status::BAD_REQUEST)?;
         let mut m: Manifest = serde_json::from_slice(bytes).map_err(|_| Status::BAD_REQUEST)?;
         if !crate::app::is_kebab(&m.name)

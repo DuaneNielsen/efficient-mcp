@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use package::Package;
+pub(crate) use package::Package;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{

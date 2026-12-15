@@ -175,6 +175,7 @@ pub enum BuildError {
     InvalidResourceUri(String),
     DuplicateHttpHook(String),
     InvalidSkillName(String),
+    InvalidSkillDirectory(String),
     UnknownDocumentType(String),
     QueryInputNotFlat { handler: String, field: String },
     ConfigSchemaMissing,
@@ -211,6 +212,7 @@ pub struct AppBuilder {
     instructions: Option<String>,
     marketplace: Option<crate::Marketplace>,
     skills: Vec<Skill>,
+    skill_dirs: Option<Vec<(String, std::path::PathBuf)>>,
     resources: Vec<Resource>,
     telemetry_fields: Vec<&'static str>,
     enable_webhooks: bool,
@@ -235,6 +237,7 @@ pub struct App {
     pub(crate) instructions: Option<String>,
     pub(crate) marketplace: Option<crate::Marketplace>,
     pub(crate) skills: Arc<Vec<Skill>>,
+    pub(crate) skill_catalog: Option<Arc<crate::skills::Catalog>>,
     pub(crate) resources: Arc<Vec<Resource>>,
     pub(crate) telemetry_fields: Arc<Vec<&'static str>>,
 }
@@ -334,6 +337,7 @@ impl AppBuilder {
             instructions: None,
             marketplace: None,
             skills: vec![],
+            skill_dirs: None,
             resources: vec![],
             telemetry_fields: vec![],
             enable_webhooks: true,
@@ -535,6 +539,23 @@ impl AppBuilder {
         self
     }
 
+    /// Enable the beta skills extension for registered skills. Off by default.
+    pub fn skills_over_mcp(mut self) -> Self {
+        self.skill_dirs.get_or_insert_with(Vec::new);
+        self
+    }
+
+    /// Opt in and snapshot a directory containing SKILL.md at build time.
+    pub fn skill_directory(self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.skill_directory_at("", path)
+    }
+
+    /// Publish under a URI prefix, for example "v2" for a second skill version.
+    pub fn skill_directory_at(mut self, prefix: impl Into<String>, path: impl Into<std::path::PathBuf>) -> Self {
+        self.skill_dirs.get_or_insert_with(Vec::new).push((prefix.into(), path.into()));
+        self
+    }
+
     /// Serve the configured plugin marketplace under `/marketplace`.
     pub fn marketplace(mut self, marketplace: crate::Marketplace) -> Self {
         self.marketplace = Some(marketplace);
@@ -627,6 +648,8 @@ impl AppBuilder {
                 return Err(BuildError::DuplicateSkill(s.name.into()));
             }
         }
+        let skill_catalog = self.skill_dirs.map(|dirs| crate::skills::Catalog::build(&self.skills, dirs))
+            .transpose()?.map(Arc::new);
         let mut resource_uris = HashSet::new();
         for r in &self.resources {
             if r.uri.starts_with("skill://") || !r.uri.contains("://") {
@@ -667,6 +690,7 @@ impl AppBuilder {
             instructions: self.instructions,
             marketplace: self.marketplace,
             skills: Arc::new(self.skills),
+            skill_catalog,
             resources: Arc::new(self.resources),
             telemetry_fields: Arc::new(self.telemetry_fields),
         })
