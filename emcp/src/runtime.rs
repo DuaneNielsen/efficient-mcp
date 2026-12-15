@@ -47,6 +47,7 @@ pub(crate) struct Runtime {
     pub mcp_push: crate::mcp::McpPushHub,
     pub stop: CancellationToken,
     pub instructions: Option<String>,
+    pub marketplace: Option<crate::Marketplace>,
     pub skills: Arc<Vec<Skill>>,
     pub resources: Arc<Vec<crate::app::Resource>>,
     pub health: AtomicU8,
@@ -147,6 +148,12 @@ pub async fn start(mut app: App, src: ConfigSource) -> Result<Server, StartupErr
         config_errors: errs,
     })?;
     let f = cfg.framework.clone();
+    if let Some(market) = app.marketplace.clone() {
+        let enabled = f.auth.enabled;
+        tokio::task::spawn_blocking(move || market.validate(enabled))
+            .await.unwrap_or(Err("marketplace validation failed"))
+            .map_err(|reason| StartupError { phase: "config", reason: reason.into(), exit_code: 2, config_errors: vec![] })?;
+    }
     if f.auth.api_tokens.enabled {
         crate::api_tokens::install(Arc::make_mut(&mut app.registry)).map_err(|reason| StartupError {
             phase:"config",reason,exit_code:2,config_errors:vec![],
@@ -209,6 +216,7 @@ pub async fn start(mut app: App, src: ConfigSource) -> Result<Server, StartupErr
         mcp_push: crate::mcp::McpPushHub::default(),
         stop: stop.clone(),
         instructions: app.instructions,
+        marketplace: app.marketplace,
         skills: app.skills.clone(),
         resources: app.resources.clone(),
         health: AtomicU8::new(STARTING),

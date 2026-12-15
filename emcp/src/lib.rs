@@ -31,6 +31,8 @@ pub mod paging;
 pub use auth::{ApiTokenIdentity, Principal, AuthDecision, ToolCall};
 pub use config::{AuthConfig, AuthMode};
 mod app;
+mod marketplace;
+pub use marketplace::{Marketplace, Visibility};
 mod config;
 mod context;
 mod error;

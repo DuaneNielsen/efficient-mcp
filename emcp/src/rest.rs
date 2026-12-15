@@ -651,5 +651,10 @@ pub(crate) fn router(rt: Arc<Runtime>, mcp: MethodRouter<()>) -> Router {
             public = public.route(&path, get(crate::auth::metadata));
         }
     }
+    if let Some(market) = &rt.marketplace {
+        let routes = crate::marketplace::routes(&rt, market)
+            .route_layer(axum::middleware::from_fn_with_state(rt.clone(), trace_custom_http));
+        public = public.merge(routes);
+    }
     outer.merge(transport).merge(public.with_state(rt)).layer(axum::extract::DefaultBodyLimit::disable())
 }

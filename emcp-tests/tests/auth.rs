@@ -731,3 +731,154 @@ async fn remote_spill_chunks_are_bounded_and_owner_scoped() {
     }
     assert_eq!(bytes, expected);
 }
+
+emcp_testkit::backend_cases!(marketplace_publication_and_live_catalog);
+async fn marketplace_publication_and_live_catalog() {
+    let issuer = Issuer::start().await;
+    let http = reqwest::Client::new();
+    let token = issuer.sign("test", &issuer.claims());
+    let plain = TestServer::start(app(), TestConfig::default()).await;
+    assert_eq!(
+        plain
+            .rest()
+            .get("/marketplace/marketplace.json", None)
+            .await
+            .0,
+        404
+    );
+    plain.stop().await;
+    let db = emcp_testkit::TestDb::new("plugins");
+    let root = db.root().join("plugins");
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg = format!(
+        "auth:\n  enabled: true\n  issuer: {}\n  audience: {RESOURCE}\n  resource: {RESOURCE}\n  mode: optional\n",
+        issuer.url
+    );
+    let build = |visibility| {
+        AppBuilder::new(AppIdentity {
+            name: "market",
+            version: "1",
+            env_prefix: "MKT",
+            config_file: "market.yaml",
+            data_dir: "./data",
+        })
+        .marketplace(
+            Marketplace::from_directory(&root)
+                .visibility(visibility)
+                .publish_scope("write"),
+        )
+        .build()
+        .unwrap()
+    };
+    let s = TestServer::start(build(Visibility::Public), TestConfig::default().yaml(&cfg)).await;
+    let catalog = format!("{}/marketplace/marketplace.json", s.base_url);
+    let list = || async {
+        http.get(&catalog)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(list().await["plugins"], json!([]));
+    let plugin = root.join("source");
+    let meta = plugin.join(".claude-plugin");
+    std::fs::create_dir_all(&meta).unwrap();
+    std::fs::write(
+        meta.join("plugin.json"),
+        r#"{"name":"demo","version":"1.0.0","description":"Example"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(plugin.join("skills/demo")).unwrap();
+    std::fs::write(
+        plugin.join("skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: A demo\n---\nHello",
+    )
+    .unwrap();
+    assert_eq!(list().await["plugins"][0]["name"], "demo");
+    let general = root.join("helper");
+    std::fs::create_dir_all(general.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        general.join(".claude-plugin/plugin.json"),
+        r#"{"name":"helper","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(general.join("helper.py"), "print(42)").unwrap();
+    assert_eq!(list().await["plugins"][1]["name"], "helper");
+    std::fs::remove_dir_all(general).unwrap();
+    let path = "/marketplace/plugins/demo/1.0.0";
+    let url = format!("{}{path}", s.base_url);
+    let zip = http
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(
+        http.put(&url)
+            .body(zip.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let mut claims = issuer.claims();
+    claims["scope"] = json!("read");
+    let reader = issuer.sign("test", &claims);
+    assert_eq!(
+        http.put(&url)
+            .bearer_auth(&reader)
+            .body(zip.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let publish = || http.put(&url).bearer_auth(&token).body(zip.clone());
+    assert_eq!(publish().send().await.unwrap().status(), 409);
+    std::fs::remove_dir_all(&plugin).unwrap();
+    assert_eq!(list().await["plugins"], json!([]));
+    assert_eq!(
+        http.put(&url)
+            .bearer_auth(&token)
+            .body("broken")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let (a, b) = tokio::join!(publish().send(), publish().send());
+    let mut codes = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    codes.sort();
+    assert_eq!(codes, [201, 409]);
+    assert_eq!(list().await["plugins"][0]["name"], "demo");
+    assert_eq!(publish().send().await.unwrap().status(), 409);
+    s.stop().await;
+    let s = TestServer::start(
+        build(Visibility::Authenticated),
+        TestConfig::default().yaml(&cfg),
+    )
+    .await;
+    for endpoint in ["/marketplace/marketplace.json", path] {
+        let url = format!("{}{endpoint}", s.base_url);
+        assert_eq!(http.get(&url).send().await.unwrap().status(), 401);
+        assert_eq!(
+            http.get(&url)
+                .bearer_auth(&reader)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    s.stop().await;
+}
