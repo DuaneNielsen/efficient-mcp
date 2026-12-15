@@ -209,6 +209,7 @@ pub struct AppBuilder {
     lifecycle: Option<Arc<dyn ErasedLifecycle>>,
     config: Option<AppConfigDecl>,
     instructions: Option<String>,
+    marketplace: Option<crate::Marketplace>,
     skills: Vec<Skill>,
     resources: Vec<Resource>,
     telemetry_fields: Vec<&'static str>,
@@ -232,6 +233,7 @@ pub struct App {
     pub(crate) lifecycle: Option<Arc<dyn ErasedLifecycle>>,
     pub(crate) config: Option<AppConfigDecl>,
     pub(crate) instructions: Option<String>,
+    pub(crate) marketplace: Option<crate::Marketplace>,
     pub(crate) skills: Arc<Vec<Skill>>,
     pub(crate) resources: Arc<Vec<Resource>>,
     pub(crate) telemetry_fields: Arc<Vec<&'static str>>,
@@ -271,7 +273,7 @@ impl App {
     }
 }
 
-fn is_kebab(s: &str) -> bool {
+pub(crate) fn is_kebab(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && !s.ends_with('-') && !s.contains("--") && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 fn is_snake(s: &str) -> bool {
@@ -330,6 +332,7 @@ impl AppBuilder {
             lifecycle: None,
             config: None,
             instructions: None,
+            marketplace: None,
             skills: vec![],
             resources: vec![],
             telemetry_fields: vec![],
@@ -532,6 +535,12 @@ impl AppBuilder {
         self
     }
 
+    /// Serve the configured plugin marketplace under `/marketplace`.
+    pub fn marketplace(mut self, marketplace: crate::Marketplace) -> Self {
+        self.marketplace = Some(marketplace);
+        self
+    }
+
     pub fn skill(mut self, s: Skill) -> Self {
         self.skills.push(s);
         self
@@ -656,6 +665,7 @@ impl AppBuilder {
             lifecycle: self.lifecycle,
             config: self.config,
             instructions: self.instructions,
+            marketplace: self.marketplace,
             skills: Arc::new(self.skills),
             resources: Arc::new(self.resources),
             telemetry_fields: Arc::new(self.telemetry_fields),

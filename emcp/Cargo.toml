@@ -45,3 +45,5 @@ tokio-util.workspace = true
 futures.workspace = true
 
 tempfile.workspace = true
+semver = "1"
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

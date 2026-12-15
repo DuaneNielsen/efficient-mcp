@@ -40,6 +40,7 @@ Start with [a minimal application](guides/DEVELOPER.md#2-a-minimal-application),
 | Area | Entry points | Test guide |
 | --- | --- | --- |
 | [handlers over REST and MCP](guides/DEVELOPER.md#3-handlers) | `Handler`, `AppBuilder::{tool, tool_with_rest, handler, mcp_only, rest_only, internal}` | [One case, three ways](guides/TESTER.md#5-one-case-three-ways) |
+| [plugin marketplace](guides/marketplace.md) | `AppBuilder::marketplace`, `Marketplace::from_directory` | [Try the server](guides/marketplace.md#try-the-server) |
 | [composition](guides/DEVELOPER.md#3-handlers) | `ctx.call::<H>(input)` (in memory, no HTTP, no JSON) | [One case, three ways](guides/TESTER.md#5-one-case-three-ways) |
 | [context](guides/DEVELOPER.md#4-request-context-and-sessions) | `RequestContext {session, request_id, correlation_id, trace, metadata, protocol}` | [One case, three ways](guides/TESTER.md#5-one-case-three-ways) |
 | [errors](guides/DEVELOPER.md#3-handlers) | `AppError::{not_found, invalid_input, conflict, unavailable, domain, internal}`, `ErrorCode::new` | [One case, three ways](guides/TESTER.md#5-one-case-three-ways) |
