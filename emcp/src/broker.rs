@@ -193,10 +193,10 @@ fn escaped(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 fn return_destination(client_id: &str) -> &'static str {
-    if client_id == CLAUDE_CIMD {
-        "Claude Code on this computer"
-    } else {
-        "the requesting application on this computer"
+    match client_id {
+        CLAUDE_CIMD => "Claude Code on this computer",
+        ANTIGRAVITY_CIMD => "Google Antigravity",
+        _ => "the requesting application on this computer",
     }
 }
 
@@ -210,6 +210,8 @@ fn consent_page(
     let service = escaped(service);
     let (client, identity_label) = if client_id == CLAUDE_CIMD {
         ("Claude Code".to_owned(), "Published client ID")
+    } else if client_id == ANTIGRAVITY_CIMD {
+        ("Google Antigravity".to_owned(), "Published client ID")
     } else {
         let client = if name.trim().is_empty() {
             "Registered application".to_owned()
@@ -287,8 +289,8 @@ async fn authorize(State(rt): Rt, Query(mut q): Query<Authorization>) -> Respons
         return invalid();
     }
     q.resource = Some(c.resource.clone());
-    let client = if q.client_id == CLAUDE_CIMD {
-        claude_metadata().await
+    let client = if matches!(q.client_id.as_str(), CLAUDE_CIMD | ANTIGRAVITY_CIMD) {
+        fetch_metadata(&q.client_id).await
     } else {
         let id = q.client_id.clone();
         match broker(&rt).db(move |db| db.get_client(&id)).await {
@@ -537,6 +539,9 @@ mod consent_tests {
 
     #[test]
     fn only_the_verified_claude_client_is_described_as_the_claude_destination() {
+        let agy = consent_page("Parts Catalog", "", ANTIGRAVITY_CIMD, &[], "ticket");
+        assert!(agy.contains("return to Google Antigravity"));
+        assert!(agy.contains("Published client ID") && agy.contains(ANTIGRAVITY_CIMD));
         let official = consent_page("Parts Catalog", "Claude Code", CLAUDE_CIMD, &[], "ticket");
         assert!(official.contains("return to Claude Code on this computer"));
         assert!(official.contains("Published client ID") && official.contains(CLAUDE_CIMD));
