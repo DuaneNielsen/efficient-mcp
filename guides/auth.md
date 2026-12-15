@@ -197,6 +197,12 @@ The optional `auth.broker.display_name` sets the service name on its consent pag
 
 The protected-resource document names the service origin as the authorization server. EMCP publishes its upstream client identity at `/oauth/workos/client-metadata.json`. WorkOS must allow Client ID Metadata Documents (CIMD) in this environment. The sole URI in that document's `redirect_uris` is `https://catalog.example.com/oauth/workos/callback`. This mode requires no dashboard-created OAuth client or client secret. A deployment with an existing confidential WorkOS Connect client can set `auth.broker.client_id` and `auth.broker.client_secret_env` instead. The latter names a secret environment variable injected into the service on both colours. Register the same exact public callback for that client.
 
+The broker also accepts Google Antigravity’s published client ID
+`https://antigravity.google/oauth/client-metadata.json` with the exact callback
+`https://antigravity.google/oauth-callback`. Choose Authenticate in Antigravity.
+WorkOS still returns to the service’s HTTPS callback first. The broker returns the
+PKCE authorization code to Antigravity. Dynamic registration accepts loopback callbacks only.
+
 In Claude Code, authenticate from the MCP connection. EMCP displays the requesting client, its permissions, and the application you will return to on your computer. The client ID is available on the consent page. Continue to WorkOS and sign in. WorkOS returns the browser to the service's HTTPS callback. EMCP verifies the signed identity, then returns its own authorization code to Claude's local callback. The client exchanges that code with its own S256 verifier. The browser can close once Claude finishes. The service issues a 15-minute access token. The `offline_access` scope also permits a rotating refresh token with a 30-day maximum session duration.
 
 To check the rollout, open the public client metadata URL, inspect its fixed redirect, then inspect `/.well-known/oauth-authorization-server` on the service. Confirm a fresh Claude Code sign-in reaches the expected WorkOS domain, shows the service callback if consent is displayed, and allows an authenticated call as the signed-in user. Existing clients using direct WorkOS bearer tokens must sign in again when broker mode is enabled. Existing personal API tokens still use their shared token store.

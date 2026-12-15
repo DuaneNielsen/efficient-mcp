@@ -5,6 +5,9 @@ use url::Url;
 
 pub(crate) const CLAUDE_CIMD: &str = "https://claude.ai/oauth/claude-code-client-metadata";
 
+pub(crate) const ANTIGRAVITY_CIMD: &str = "https://antigravity.google/oauth/client-metadata.json";
+const ANTIGRAVITY_CALLBACK: &str = "https://antigravity.google/oauth-callback";
+
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct ClientMetadata {
     #[serde(default)]
@@ -30,7 +33,7 @@ fn loopback(s: &str) -> Option<Url> {
     .then_some(url)
 }
 
-pub(crate) fn validate_registration(m: &ClientMetadata) -> bool {
+fn valid_public_client(m: &ClientMetadata) -> bool {
     (1..=16).contains(&m.redirect_uris.len())
         && m.client_name.len() <= 128
         && m.token_endpoint_auth_method
@@ -41,12 +44,20 @@ pub(crate) fn validate_registration(m: &ClientMetadata) -> bool {
             v.iter()
                 .all(|s| matches!(s.as_str(), "authorization_code" | "refresh_token"))
         })
+}
+
+pub(crate) fn validate_registration(m: &ClientMetadata) -> bool {
+    valid_public_client(m)
         && m.redirect_uris
             .iter()
             .all(|s| s.len() <= 2048 && loopback(s).is_some())
 }
 impl ClientMetadata {
     pub fn accepts_redirect(&self, redirect: &str) -> bool {
+        if self.client_id.as_deref() == Some(ANTIGRAVITY_CIMD) {
+            return redirect == ANTIGRAVITY_CALLBACK
+                && self.redirect_uris == [ANTIGRAVITY_CALLBACK];
+        }
         let Some(mut incoming) = loopback(redirect) else {
             return false;
         };
@@ -59,20 +70,34 @@ impl ClientMetadata {
         })
     }
 }
-pub(crate) async fn claude_metadata() -> Option<ClientMetadata> {
+
+fn published_metadata(id: &str, bytes: &[u8]) -> Option<ClientMetadata> {
+    let m: ClientMetadata = serde_json::from_slice(bytes).ok()?;
+    if m.client_id.as_deref() != Some(id) {
+        return None;
+    }
+    match id {
+        CLAUDE_CIMD if validate_registration(&m) => Some(m),
+        ANTIGRAVITY_CIMD if valid_public_client(&m) && m.accepts_redirect(ANTIGRAVITY_CALLBACK) => {
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) async fn fetch_metadata(id: &str) -> Option<ClientMetadata> {
+    let url = match id {
+        CLAUDE_CIMD => CLAUDE_CIMD,
+        ANTIGRAVITY_CIMD => ANTIGRAVITY_CIMD,
+        _ => return None,
+    };
     use std::time::Duration;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
         .ok()?;
-    let mut response = client
-        .get(CLAUDE_CIMD)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
+    let mut response = client.get(url).send().await.ok()?.error_for_status().ok()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if bytes.len() + chunk.len() > 16384 {
@@ -80,8 +105,7 @@ pub(crate) async fn claude_metadata() -> Option<ClientMetadata> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    let m: ClientMetadata = serde_json::from_slice(&bytes).ok()?;
-    (m.client_id.as_deref() == Some(CLAUDE_CIMD) && validate_registration(&m)).then_some(m)
+    published_metadata(id, &bytes)
 }
 pub(crate) fn valid_challenge(challenge: &str) -> bool {
     challenge.len() == 43
@@ -118,6 +142,41 @@ mod tests {
         ] {
             assert!(!m.accepts_redirect(uri));
         }
+    }
+
+    #[test]
+    fn antigravity_requires_its_exact_published_https_callback() {
+        let callback = "https://antigravity.google/oauth-callback";
+        let mut m: ClientMetadata = serde_json::from_value(serde_json::json!({
+            "client_id": "https://antigravity.google/oauth/client-metadata.json",
+            "client_name": "Google Antigravity", "redirect_uris": [callback],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"], "token_endpoint_auth_method": "none"
+        }))
+        .unwrap();
+        let bytes = serde_json::to_vec(&m).unwrap();
+        assert!(
+            published_metadata(ANTIGRAVITY_CIMD, &bytes)
+                .unwrap()
+                .accepts_redirect(callback)
+        );
+        assert!(published_metadata(CLAUDE_CIMD, &bytes).is_none());
+        assert!(m.accepts_redirect(callback));
+        assert!(!validate_registration(&m));
+        for other in [
+            "https://antigravity.google/oauth-callback/",
+            "https://antigravity.google/oauth-callback?state=other",
+            "https://antigravity.google:444/oauth-callback",
+            "http://localhost:54321/callback",
+        ] {
+            assert!(!m.accepts_redirect(other));
+        }
+        m.redirect_uris.push("http://localhost/callback".to_owned());
+        assert!(published_metadata(ANTIGRAVITY_CIMD, &serde_json::to_vec(&m).unwrap()).is_none());
+        m.redirect_uris.pop();
+        m.client_id = None;
+        assert!(!m.accepts_redirect(callback));
+        assert!(!validate_registration(&m));
     }
 
     #[test]
