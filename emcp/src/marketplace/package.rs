@@ -108,13 +108,48 @@ impl Package {
 
     pub fn manifest(&self) -> Result<Manifest, Status> {
         let (bytes, _) = self.files.get(MANIFEST).ok_or(Status::BAD_REQUEST)?;
-        let m: Manifest = serde_json::from_slice(bytes).map_err(|_| Status::BAD_REQUEST)?;
+        let mut m: Manifest = serde_json::from_slice(bytes).map_err(|_| Status::BAD_REQUEST)?;
         if !crate::app::is_kebab(&m.name)
             || m.name.len() > 100
             || m.version.len() > 100
             || semver::Version::parse(&m.version).is_err()
         {
             return Err(Status::BAD_REQUEST);
+        }
+        for client in ["codex", "antigravity"] {
+            if let Some((bytes, _)) = self.files.get(&format!(".{client}-plugin/plugin.json")) {
+                let other: Manifest =
+                    serde_json::from_slice(bytes).map_err(|_| Status::BAD_REQUEST)?;
+                if other.name != m.name || other.version != m.version {
+                    return Err(Status::BAD_REQUEST);
+                }
+            }
+        }
+        let source: Value = serde_json::from_slice(bytes).map_err(|_| Status::BAD_REQUEST)?;
+        for field in [
+            "hooks",
+            "mcpServers",
+            "skills",
+            "commands",
+            "agents",
+            "lspServers",
+            "outputStyles",
+            "dependencies",
+        ] {
+            if source.get(field).is_some() {
+                m.warnings.push(format!(
+                    "Claude {field} configuration is not translated for Codex or Antigravity"
+                ));
+            }
+        }
+        for (file, alternative) in [
+            (".mcp.json", "mcp_config.json"),
+            ("hooks/hooks.json", "hooks.json"),
+        ] {
+            if self.files.contains_key(file) {
+                m.warnings
+                    .push(format!("Antigravity ignores {file}. Use {alternative}"));
+            }
         }
         Ok(m)
     }
