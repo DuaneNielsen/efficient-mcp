@@ -941,3 +941,143 @@ async fn marketplace_publication_and_live_catalog() {
     }
     s.stop().await;
 }
+
+emcp_testkit::backend_cases!(external_gateway);
+async fn external_gateway() {
+    use std::fs;
+    const HOP: &str = "x-emcp-gateway-hop";
+    const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let old = Issuer::start().await;
+    let new = Issuer::start().await;
+    let before = old.server("  api_tokens: {enabled: true}").await;
+    let jwt = format!("Bearer {}", old.sign("test", &old.claims()));
+    let signed = before.mcp_with_headers(&[("authorization", &jwt)]).await;
+    let created = signed
+        .call(
+            "create_api_token",
+            json!({"label":"runner"}),
+            Default::default(),
+        )
+        .await;
+    let runner = format!(
+        "Bearer {}",
+        created["structuredContent"]["token"].as_str().unwrap()
+    );
+    let db = before.db();
+    let hop = db.root().join("hop");
+    let revoked = db.root().join("revoked");
+    fs::write(&hop, SECRET).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hop, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(&revoked, r#"{"subjects":[],"session_ids":[]}"#).unwrap();
+    let cfg = TestConfig::default().yaml(&format!(
+        "auth:
+  enabled: true
+  issuer: {}
+  resource: {RESOURCE}
+  mode: optional
+  api_tokens: {{enabled: true}}
+  gateway:
+    enabled: true
+    hop_token_file: {}
+    subject_claim: workos_id
+    identity_issuer: {}
+    revocations_file: {}",
+        new.url,
+        hop.display(),
+        old.url,
+        revoked.display()
+    ));
+    let s = TestServer::start_with_db(app(), db, cfg).await;
+    let rest = s.rest();
+    let mut claims = new.claims();
+    claims["sub"] = json!("realm-id");
+    claims["workos_id"] = json!("alice");
+    claims["sid"] = json!("login");
+    let bearer = format!("Bearer {}", new.sign("test", &claims));
+    let auth = [(HOP, SECRET), ("authorization", bearer.as_str())];
+    let pat = [(HOP, SECRET), ("authorization", runner.as_str())];
+    for path in [META, "/custom", "/_emcp/health", "/mcp"] {
+        assert_eq!(
+            rest.call("GET", path, None, &[("authorization", &bearer)])
+                .await
+                .0,
+            403
+        );
+    }
+    assert_eq!(
+        rest.call("GET", "/custom", None, &[(HOP, "bad")]).await.0,
+        403
+    );
+    assert_eq!(
+        rest.call("GET", META, None, &[(HOP, SECRET)]).await.1["authorization_servers"],
+        json!([new.url])
+    );
+    assert_eq!(
+        rest.call("GET", "/custom", None, &[(HOP, SECRET)]).await.1,
+        "local"
+    );
+    assert_eq!(
+        rest.call("PUT", "/records/x", Some(&json!({})), &[(HOP, SECRET)])
+            .await
+            .0,
+        401
+    );
+    for h in [&auth, &pat] {
+        let (status, v) = rest.call("POST", "/v1/identify", Some(&json!({})), h).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["identity"][0], "alice");
+        assert_eq!(v["identity"][1], old.url);
+    }
+    let m = s.mcp_with_headers(&auth).await;
+    assert_eq!(
+        m.call("identify", json!({}), Default::default()).await["structuredContent"]["identity"][0],
+        "alice"
+    );
+    for value in [json!(null), json!(42), json!(" "), json!(" alice")] {
+        claims["workos_id"] = value;
+        let bad = format!("Bearer {}", new.sign("test", &claims));
+        assert_eq!(
+            rest.call(
+                "GET",
+                "/custom",
+                None,
+                &[(HOP, SECRET), ("authorization", &bad)]
+            )
+            .await
+            .0,
+            401
+        );
+    }
+    fs::write(&revoked, r#"{"subjects":[],"session_ids":["login"]}"#).unwrap();
+    assert_eq!(rest.call("GET", "/custom", None, &auth).await.0, 401);
+    assert_eq!(
+        rest.call(
+            "POST",
+            "/mcp",
+            Some(&json!({})),
+            &[
+                auth[0],
+                auth[1],
+                ("mcp-session-id", m.mcp_session_id().unwrap())
+            ]
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(rest.call("GET", "/custom", None, &pat).await.0, 200);
+    fs::write(&revoked, r#"{"subjects":["alice"],"session_ids":[]}"#).unwrap();
+    assert_eq!(rest.call("GET", "/custom", None, &pat).await.0, 401);
+    fs::write(&revoked, "invalid").unwrap();
+    assert_eq!(rest.call("GET", "/custom", None, &auth).await.0, 503);
+    assert_eq!(
+        rest.call("GET", "/custom", None, &[(HOP, SECRET)]).await.0,
+        200
+    );
+    fs::remove_file(hop).unwrap();
+    assert_eq!(rest.call("GET", META, None, &auth).await.0, 503);
+}
