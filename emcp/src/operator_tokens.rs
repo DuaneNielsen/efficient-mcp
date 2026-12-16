@@ -59,7 +59,7 @@ async fn execute(app: &App, src: &ConfigSource, args: &[String]) -> Result<Value
             "enable auth.enabled and auth.api_tokens.enabled in the service configuration".into(),
         );
     }
-    let issuer = &auth.issuer;
+    let issuer = auth.identity_issuer();
     let store = open_store(app, &cfg, Default::default())
         .await
         .map_err(|_| "could not open configured framework store")?;

@@ -70,7 +70,7 @@ pub(crate) async fn verify(rt: &Runtime, bearer: &str) -> Option<Principal> {
     let t = record.info;
     let at = now();
     if !bool::from(expected.ct_eq(hash.as_slice()))
-        || record.issuer != rt.config.framework.auth.issuer
+        || record.issuer != *rt.config.framework.auth.identity_issuer()
         || t.revoked_at.is_some()
         || t.expires_at.is_some_and(|e| e <= at)
     {

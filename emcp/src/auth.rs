@@ -7,7 +7,7 @@ use axum::{
     Json,
     extract::{Request, State},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use http::{HeaderMap, StatusCode, header};
 use jsonwebtoken::{
@@ -89,7 +89,7 @@ tokio::task_local! { pub(crate) static HTTP_PRINCIPAL: Arc<Principal>; }
 const METADATA: &str = "/.well-known/oauth-protected-resource";
 const COOLDOWN: Duration = Duration::from_secs(30);
 
-fn endpoint(value: &str) -> bool {
+pub(crate) fn endpoint(value: &str) -> bool {
     Url::parse(value).is_ok_and(|u| {
         u.has_host()
             && matches!(u.scheme(), "http" | "https")
@@ -280,7 +280,7 @@ impl Verifier {
         if claims["iss"].as_str()? != c.issuer {
             return None;
         }
-        let subject = claims["sub"].as_str()?.to_owned();
+        let subject = c.subject(&claims)?.to_owned();
         let scopes = if let Some(s) = claims["scope"].as_str() {
             s.split_ascii_whitespace().map(str::to_owned).collect()
         } else {
@@ -296,7 +296,7 @@ impl Verifier {
             api_token: None,
             authenticated: true,
             subject,
-            issuer: c.issuer.clone(),
+            issuer: c.identity_issuer().clone(),
             scopes,
             claims,
         })
@@ -392,6 +392,9 @@ pub(crate) async fn authenticate(
     next: Next,
 ) -> Response {
     let c = &rt.config.framework.auth;
+    if req.headers().get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return challenge(&rt, req.headers(), Some("invalid_token"), None);
+    }
     let Some(raw) = req.headers_mut().remove(header::AUTHORIZATION) else {
         if c.mode == crate::AuthMode::Optional {
             let principal = Arc::new(Principal::local(&c.default_user));
@@ -421,6 +424,11 @@ pub(crate) async fn authenticate(
         None => None,
     };
     if let Some(p) = principal {
+        match crate::gateway::revoked(c, &p).await {
+            Ok(false) => {}
+            Ok(true) => return challenge(&rt, req.headers(), Some("invalid_token"), None),
+            Err(()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
         if !c.required_scopes.iter().all(|s| p.scopes.contains(s)) {
             return challenge(&rt, req.headers(), Some("insufficient_scope"), None);
         }

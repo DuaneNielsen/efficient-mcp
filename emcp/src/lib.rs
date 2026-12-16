@@ -21,6 +21,7 @@
 //! allocates, who owns it and when it is released, in its module docs.
 
 mod auth;
+mod gateway;
 mod broker;
 mod broker_client;
 mod broker_store;
@@ -29,7 +30,7 @@ mod api_tokens;
 mod operator_tokens;
 pub mod paging;
 pub use auth::{ApiTokenIdentity, Principal, AuthDecision, ToolCall};
-pub use config::{AuthConfig, AuthMode};
+pub use config::{AuthConfig, AuthMode, GatewayConfig};
 mod app;
 mod marketplace;
 pub use marketplace::{Marketplace, Visibility};

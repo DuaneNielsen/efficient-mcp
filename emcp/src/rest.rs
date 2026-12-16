@@ -656,5 +656,10 @@ pub(crate) fn router(rt: Arc<Runtime>, mcp: MethodRouter<()>) -> Router {
             .route_layer(axum::middleware::from_fn_with_state(rt.clone(), trace_custom_http));
         public = public.merge(routes);
     }
-    outer.merge(transport).merge(public.with_state(rt)).layer(axum::extract::DefaultBodyLimit::disable())
+    let routes = outer.merge(transport).merge(public.with_state(rt.clone())).layer(axum::extract::DefaultBodyLimit::disable());
+    if c.gateway.enabled {
+        routes.layer(axum::middleware::from_fn_with_state(rt, crate::gateway::enforce))
+    } else {
+        routes
+    }
 }
