@@ -1170,3 +1170,39 @@ fn gateway_requires_complete_configuration() {
         );
     }
 }
+
+#[test]
+fn retired_broker_fails_closed() {
+    let source = |enabled| ConfigSource {
+        base_yaml: Some(format!(
+            "auth: {{enabled: true, provider: workos, issuer: 'https://issuer.example', resource: 'https://ledger.example/mcp', broker: {{enabled: {enabled}}}}}"
+        )),
+        ..Default::default()
+    };
+    assert!(emcp::resolve_config(&app(), &source(false)).is_ok());
+    let errors = emcp::resolve_config(&app(), &source(true))
+        .err()
+        .expect("embedded broker must not start");
+    assert!(errors.iter().any(|e| matches!(e, ConfigError::Invalid { key, reason, .. }
+        if key == "auth.broker.enabled" && reason.contains("retired"))));
+}
+
+#[tokio::test]
+async fn retired_broker_routes_are_absent() {
+    let issuer = Issuer::start().await;
+    let server = issuer.server("  mode: optional\n  broker: {enabled: false}").await;
+    let rest = server.rest();
+    for (method, path) in [
+        ("GET", "/.well-known/oauth-authorization-server"),
+        ("GET", "/oauth/authorize"),
+        ("POST", "/oauth/register"),
+        ("POST", "/oauth/token"),
+        ("GET", "/oauth/workos/callback"),
+        ("GET", "/oauth/workos/client-metadata.json"),
+    ] {
+        assert_eq!(rest.call(method, path, None, &[]).await.0, 404, "{path}");
+    }
+    let (status, metadata) = rest.get(META, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(metadata["authorization_servers"], json!([issuer.url]));
+}

@@ -22,10 +22,6 @@
 
 mod auth;
 mod gateway;
-mod broker;
-mod broker_client;
-mod broker_store;
-mod broker_upstream;
 mod api_tokens;
 mod operator_tokens;
 pub mod paging;

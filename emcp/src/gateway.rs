@@ -72,7 +72,6 @@ pub(crate) fn validate(c: &AuthConfig) -> Result<(), (&'static str, &'static str
         return Ok(());
     }
     if !c.enabled
-        || c.broker.enabled
         || c.resource.is_empty()
         || !["mcp", "rest"]
             .iter()
@@ -80,7 +79,7 @@ pub(crate) fn validate(c: &AuthConfig) -> Result<(), (&'static str, &'static str
     {
         return Err((
             "auth.gateway.enabled",
-            "requires enabled auth, explicit resource, protected MCP and REST and disabled embedded broker",
+            "requires enabled auth, explicit resource, protected MCP and REST",
         ));
     }
     if !valid_id(&g.subject_claim) {

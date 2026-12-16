@@ -179,32 +179,21 @@ Use the provider's exact subject for the intended token owner. Mint accepts a no
 
 The operator grants explicit scopes, separated by commas or spaces. When the service declares supported scopes, select from that list. The configured default and maximum lifetimes also apply to operator tokens. Use `--expires-in SECONDS` to request a lifetime. The bearer occupies one line in the new mode-0600 output file. Choose a private directory and a fresh filename. Standard output contains public JSON metadata. `subject` identifies the application identity the token acts as. The audit field `minted_by` records the effective Unix account running the mint command. List without a subject to inspect the configured issuer's tokens. Revocation takes effect through the usual shared-store checks.
 
-## Use the service's HTTPS callback for WorkOS sign-in
+## Migrate from the embedded WorkOS broker
 
-Enable the framework broker when WorkOS should return the browser to the application's public domain. Apply the same settings to both colours, route `/.well-known/*` and `/oauth/*` to EMCP over HTTPS, and share the configured database between instances.
+The embedded OAuth server has retired. EMCP still verifies bearer tokens and
+serves protected-resource metadata. For a first-party WorkOS callback on your
+own domain, [configure an external authorization server](gateway.md) before
+upgrading. Direct WorkOS token verification remains supported.
 
-```yaml
-auth:
-  enabled: true
-  provider: workos
-  authkit_domain: YOUR-ENV.authkit.app
-  resource: https://catalog.example.com/mcp
-  broker:
-    enabled: true
-    display_name: Parts Catalog
-  scopes_supported: [openid, profile, email, offline_access]
-```
-
-The optional `auth.broker.display_name` sets the service name on its consent page and in the upstream client metadata that WorkOS reads. It defaults to the application identity name and must contain visible text.
-
-The protected-resource document names the service origin as the authorization server. EMCP publishes its upstream client identity at `/oauth/workos/client-metadata.json`. WorkOS must allow Client ID Metadata Documents (CIMD) in this environment. The sole URI in that document's `redirect_uris` is `https://catalog.example.com/oauth/workos/callback`. This mode requires no dashboard-created OAuth client or client secret. A deployment with an existing confidential WorkOS Connect client can set `auth.broker.client_id` and `auth.broker.client_secret_env` instead. The latter names a secret environment variable injected into the service on both colours. Register the same exact public callback for that client.
-
-The broker also accepts Google Antigravity’s published client ID
-`https://antigravity.google/oauth/client-metadata.json` with the exact callback
-`https://antigravity.google/oauth-callback`. Choose Authenticate in Antigravity.
-WorkOS still returns to the service’s HTTPS callback first. The broker returns the
-PKCE authorization code to Antigravity. Dynamic registration accepts loopback callbacks only.
-
-In Claude Code, authenticate from the MCP connection. EMCP displays the requesting client, its permissions, and the application you will return to on your computer. The client ID is available on the consent page. Continue to WorkOS and sign in. WorkOS returns the browser to the service's HTTPS callback. EMCP verifies the signed identity, then returns its own authorization code to Claude's local callback. The client exchanges that code with its own S256 verifier. The browser can close once Claude finishes. The service issues a 15-minute access token. The `offline_access` scope also permits a rotating refresh token with a 30-day maximum session duration.
-
-To check the rollout, open the public client metadata URL, inspect its fixed redirect, then inspect `/.well-known/oauth-authorization-server` on the service. Confirm a fresh Claude Code sign-in reaches the expected WorkOS domain, shows the service callback if consent is displayed, and allows an authenticated call as the signed-in user. Existing clients using direct WorkOS bearer tokens must sign in again when broker mode is enabled. Existing personal API tokens still use their shared token store.
+1. Keep the prior executable, configuration and broker database available for rollback.
+   Stage the external issuer and verify that it maps existing accounts to the same
+   subject and identity issuer. Check an existing runner token against its own data.
+2. Remove the `auth.broker` section and its secret environment file reference.
+   A disabled section is accepted during migration. Setting `auth.broker.enabled`
+   to true stops startup with a migration error.
+3. Route discovery to the new issuer and remove forwarding to EMCP's old `/oauth/*`
+   routes. Sign in again from desktop clients. The external issuer cannot refresh
+   old embedded grants. Check public reads and authenticated writes.
+4. After the rollback window closes, revoke the old client credential and retire
+   its secret file. The upgrade leaves stored grants untouched.
