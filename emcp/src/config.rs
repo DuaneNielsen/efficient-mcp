@@ -40,7 +40,12 @@ pub enum AuthMode {
 
 section!(ApiTokenConfig { enabled: bool = false, max_lifetime: Option<u64> = None, default_lifetime: Option<u64> = None, prefix: String = "emcp_pat_".into() });
 section!(BrokerConfig { enabled: bool = false, display_name: Option<String> = None, client_id: Option<String> = None, client_secret_env: Option<String> = None });
-section!(AuthConfig { broker: BrokerConfig = Default::default(), api_tokens: ApiTokenConfig = Default::default(), mode: AuthMode = AuthMode::Required, default_user: String = "local".into(), enabled: bool = false, issuer: String = String::new(), provider: String = String::new(), authkit_domain: String = String::new(),
+section!(GatewayConfig {
+    enabled: bool = false, hop_token_file: String = String::new(),
+    subject_claim: String = "sub".into(), identity_issuer: String = String::new(),
+    revocations_file: String = String::new()
+});
+section!(AuthConfig { gateway: GatewayConfig = Default::default(), broker: BrokerConfig = Default::default(), api_tokens: ApiTokenConfig = Default::default(), mode: AuthMode = AuthMode::Required, default_user: String = "local".into(), enabled: bool = false, issuer: String = String::new(), provider: String = String::new(), authkit_domain: String = String::new(),
     #[serde(deserialize_with = "audience_values")] audience: Vec<String> = vec![],
     jwks_url: String = String::new(), resource: String = String::new(), scopes_supported: Vec<String> = vec![],
     required_scopes: Vec<String> = vec![], algorithms: Vec<String> = vec!["RS256".into(), "ES256".into()],
@@ -414,6 +419,9 @@ pub(crate) fn resolve(
     }
     if auth.audience.is_empty() && !auth.resource.is_empty() {
         auth.audience.push(auth.resource.clone());
+    }
+    if let Err((key, reason)) = crate::gateway::validate(auth) {
+        errs.push(ConfigError::Invalid { key: key.into(), source: source_of(&sources, key), reason: reason.into() });
     }
     if framework.auth.enabled {
         for (key, reason) in crate::auth::config_errors(&framework.auth) {

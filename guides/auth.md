@@ -2,6 +2,8 @@
 
 The identity provider signs users in, obtains consent and issues access tokens. The MCP client discovers the provider, opens the browser sign-in flow, stores the tokens and refreshes the access token when it has a refresh token. emcp acts as the protected resource. It verifies each request and gives your application the verified identity for authorization. [Claude Code MCP authentication](https://code.claude.com/docs/en/mcp#authenticate-with-remote-mcp-servers)
 
+For a dedicated authorization server and a gateway, see [external login, identity continuity and rollback](gateway.md).
+
 ## Configure the resource
 
 Auth is off by default. For a catalog exposed at `https://catalog.example.com/mcp`, register that URL as the resource at your provider and use the same value for the expected token audience. This example requires the provider to grant `catalog:read`.

@@ -55,7 +55,7 @@ Start with [a minimal application](guides/DEVELOPER.md#2-a-minimal-application),
 | [telemetry](guides/DEVELOPER.md#10-telemetry) | `emcp::tracing` spans and events; `ctx.metrics().counter("app.x")` | [Telemetry](guides/TESTER.md#11-telemetry) |
 | [lifecycle](guides/DEVELOPER.md#9-configuration-and-lifecycle) | `AppLifecycle::{start, shutdown}`, `StartContext` | [Servers and databases](guides/TESTER.md#2-servers-and-databases) |
 
-For deployment, see [application databases](guides/database.md), [authentication](guides/auth.md), and [blue-green deployment](guides/blue-green.md). The [framework reference](guides/framework.md) covers API behavior and known limitations.
+For deployment, see [application databases](guides/database.md), [authentication](guides/auth.md), [external gateways](guides/gateway.md), and [blue-green deployment](guides/blue-green.md). The [framework reference](guides/framework.md) covers API behavior and known limitations.
 
 ## Build and test
 

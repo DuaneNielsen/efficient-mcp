@@ -207,7 +207,14 @@ impl TestServer {
         let base_url = format!("http://{addr}");
         let mcp_url = format!("{base_url}{}", server.config().framework.server.mcp.path);
         let ts = TestServer { app, cfg, db, server: Some(server), base_url, mcp_url };
-        let (st, body) = ts.rest().get("/_emcp/health", None).await;
+        // Only the readiness probe acts as the gateway. Tests supply their own request headers.
+        let gateway = &ts.server().config().framework.auth.gateway;
+        let (st, body) = if gateway.enabled {
+            let hop = std::fs::read_to_string(&gateway.hop_token_file).expect("gateway test credential");
+            ts.rest().call("GET", "/_emcp/health", None, &[("x-emcp-gateway-hop", hop.trim_end())]).await
+        } else {
+            ts.rest().get("/_emcp/health", None).await
+        };
         assert_eq!((st, body["status"].as_str()), (200, Some("ready")), "health not ready: {body}");
         Ok(ts)
     }

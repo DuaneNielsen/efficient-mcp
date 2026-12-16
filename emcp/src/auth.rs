@@ -7,7 +7,7 @@ use axum::{
     Json,
     extract::{Request, State},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use http::{HeaderMap, StatusCode, header};
 use jsonwebtoken::{
@@ -89,7 +89,7 @@ tokio::task_local! { pub(crate) static HTTP_PRINCIPAL: Arc<Principal>; }
 const METADATA: &str = "/.well-known/oauth-protected-resource";
 const COOLDOWN: Duration = Duration::from_secs(30);
 
-fn endpoint(value: &str) -> bool {
+pub(crate) fn endpoint(value: &str) -> bool {
     Url::parse(value).is_ok_and(|u| {
         u.has_host()
             && matches!(u.scheme(), "http" | "https")
@@ -280,7 +280,7 @@ impl Verifier {
         if claims["iss"].as_str()? != c.issuer {
             return None;
         }
-        let subject = claims["sub"].as_str()?.to_owned();
+        let subject = c.subject(&claims)?.to_owned();
         let scopes = if let Some(s) = claims["scope"].as_str() {
             s.split_ascii_whitespace().map(str::to_owned).collect()
         } else {
@@ -296,7 +296,7 @@ impl Verifier {
             api_token: None,
             authenticated: true,
             subject,
-            issuer: c.issuer.clone(),
+            issuer: c.identity_issuer().to_owned(),
             scopes,
             claims,
         })
@@ -392,6 +392,9 @@ pub(crate) async fn authenticate(
     next: Next,
 ) -> Response {
     let c = &rt.config.framework.auth;
+    if req.headers().get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return challenge(&rt, req.headers(), Some("invalid_token"), None);
+    }
     let Some(raw) = req.headers_mut().remove(header::AUTHORIZATION) else {
         if c.mode == crate::AuthMode::Optional {
             let principal = Arc::new(Principal::local(&c.default_user));
@@ -421,6 +424,11 @@ pub(crate) async fn authenticate(
         None => None,
     };
     if let Some(p) = principal {
+        match crate::gateway::revoked(c, &p).await {
+            Ok(false) => {}
+            Ok(true) => return challenge(&rt, req.headers(), Some("invalid_token"), None),
+            Err(()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
         if !c.required_scopes.iter().all(|s| p.scopes.contains(s)) {
             return challenge(&rt, req.headers(), Some("insufficient_scope"), None);
         }
@@ -437,7 +445,12 @@ pub(crate) async fn doctor(c: &AuthConfig) -> bool {
     let doc = verifier.discovery(c).await;
     let metadata = doc.is_some();
     let doc = doc.unwrap_or(Value::Null);
-    let keys = match doc["jwks_uri"].as_str().filter(|s| endpoint(s)) {
+    let jwks = if c.jwks_url.is_empty() {
+        doc["jwks_uri"].as_str().filter(|s| endpoint(s))
+    } else {
+        Some(c.jwks_url.as_str())
+    };
+    let keys = match jwks {
         Some(uri) => verifier.fetch::<JwkSet>(uri).await.is_some_and(|set| !set.keys.is_empty()),
         None => false,
     };
@@ -451,6 +464,12 @@ pub(crate) async fn doctor(c: &AuthConfig) -> bool {
     }
     if c.broker.enabled {
         println!("Broker callback: {}/oauth/workos/callback", crate::broker::issuer(c));
+    } else if c.gateway.enabled {
+        println!("Gateway admission enabled for all HTTP routes");
+        println!("Authorization server: {}", c.issuer);
+        println!("Identity issuer: {}", c.identity_issuer());
+        println!("Subject claim: {}", c.gateway.subject_claim);
+        println!("Revocation snapshot configured: {}", !c.gateway.revocations_file.is_empty());
     } else { println!("Reminder: tokens must carry aud equal to a configured audience. For WorkOS, register the MCP URL as a Resource Indicator and set it as default."); }
     metadata && keys && registration
 }
