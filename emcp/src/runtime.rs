@@ -39,7 +39,6 @@ pub(crate) struct Runtime {
     pub tasks: Tasks,
     pub config: Arc<EffectiveConfig>,
     pub hooks: Arc<HookDispatcher>,
-    pub broker: std::sync::OnceLock<crate::broker::Broker>,
     pub auth: Option<crate::auth::Verifier>,
     pub authorizer: Option<crate::auth::Authorizer>,
     pub http_hooks: Arc<Vec<HttpHookEntry>>,
@@ -207,7 +206,6 @@ pub async fn start(mut app: App, src: ConfigSource) -> Result<Server, StartupErr
         metrics: Metrics::new(meter.clone()),
         counters,
         tasks,
-        broker: Default::default(),
         auth: f.auth.enabled.then(crate::auth::Verifier::default),
         authorizer: app.authorizer.clone(),
         config: Arc::new(cfg),
@@ -230,11 +228,6 @@ pub async fn start(mut app: App, src: ConfigSource) -> Result<Server, StartupErr
         request_refusals: meter.u64_counter("emcp.request.refusals").build(),
         request_errors: meter.u64_counter("emcp.request.errors").build(),
     });
-    if f.auth.broker.enabled {
-        let broker = crate::broker::Broker::open(&start_context(&rt), &f.auth)
-            .map_err(|reason| StartupError { phase: "broker", reason, exit_code: 3, config_errors: vec![] })?;
-        let _ = rt.broker.set(broker);
-    }
     rt.hooks.start();
     rt.tasks.start_sweeper();
     // 6. application start.

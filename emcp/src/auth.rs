@@ -321,7 +321,7 @@ fn resource(c: &AuthConfig, headers: &HeaderMap) -> String {
 pub(crate) async fn metadata(State(rt): State<Arc<Runtime>>, headers: HeaderMap) -> Json<Value> {
     let c = &rt.config.framework.auth;
     Json(
-        json!({"resource": resource(c, &headers), "authorization_servers": [crate::broker::issuer(c)],
+        json!({"resource": resource(c, &headers), "authorization_servers": [c.issuer],
         "scopes_supported": c.scopes_supported, "bearer_methods_supported": ["header"]}),
     )
 }
@@ -414,12 +414,6 @@ pub(crate) async fn authenticate(
             if verified.is_none() { rt.metrics.cached_counter("emcp.auth.api_tokens.failed").add(1,&[]); }
             verified
         }
-        Some(t) if rt.broker.get().is_some() => {
-            let store = rt.broker.get().unwrap().store.clone();
-            let resource = c.resource.clone();
-            let token = t.to_owned();
-            tokio::task::spawn_blocking(move || store.lookup_access(&token, &resource, crate::broker::now())).await.ok().and_then(Result::ok).flatten()
-        }
         Some(t) => rt.auth.as_ref().expect("protected route").verify(c,t,req.headers()).await,
         None => None,
     };
@@ -454,17 +448,15 @@ pub(crate) async fn doctor(c: &AuthConfig) -> bool {
         Some(uri) => verifier.fetch::<JwkSet>(uri).await.is_some_and(|set| !set.keys.is_empty()),
         None => false,
     };
-    let registration = if c.broker.enabled { c.broker.client_id.is_some() || doc["client_id_metadata_document_supported"] == true } else { doc["registration_endpoint"].as_str().is_some_and(endpoint)
-        || doc["client_id_metadata_document_supported"] == true };
+    let registration = doc["registration_endpoint"].as_str().is_some_and(endpoint)
+        || doc["client_id_metadata_document_supported"] == true;
     for (passed, label) in [(metadata, "issuer metadata"), (keys, "jwks_uri has signing keys"), (registration, "client registration")] {
         println!("{} {label}", if passed { "PASS" } else { "FAIL" });
     }
     if !registration {
         println!("clients cannot register themselves; enable CIMD and DCR at the provider (for WorkOS: Connect -> Configuration in the dashboard, dashboard-only)");
     }
-    if c.broker.enabled {
-        println!("Broker callback: {}/oauth/workos/callback", crate::broker::issuer(c));
-    } else if c.gateway.enabled {
+    if c.gateway.enabled {
         println!("Gateway admission enabled for all HTTP routes");
         println!("Authorization server: {}", c.issuer);
         println!("Identity issuer: {}", c.identity_issuer());

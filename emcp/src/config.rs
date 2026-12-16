@@ -396,20 +396,12 @@ pub(crate) fn resolve(
     } else if !matches!(auth.provider.as_str(), "" | "workos") {
         errs.push(ConfigError::Invalid { key: "auth.provider".into(), source: source_of(&sources, "auth.provider"), reason: "unknown provider (supported preset: workos)".into() });
     }
-    if let Some(name) = &mut auth.broker.display_name {
-        if name.trim().is_empty() {
-            errs.push(ConfigError::Invalid { key: "auth.broker.display_name".into(), source: source_of(&sources, "auth.broker.display_name"), reason: "expected a nonempty display name".into() });
-        } else {
-            *name = name.trim().to_owned();
-        }
-    }
     if auth.broker.enabled {
-        if !auth.enabled || auth.provider != "workos" || crate::broker_upstream::metadata_document(auth, "EMCP").is_none() {
-            errs.push(ConfigError::Invalid { key:"auth.broker.enabled".into(), source:source_of(&sources,"auth.broker.enabled"), reason:"requires enabled WorkOS authentication and a public HTTPS resource".into() });
-        }
-        if auth.scopes_supported.is_empty() {
-            auth.scopes_supported = ["openid","profile","email","offline_access"].map(String::from).to_vec();
-        }
+        errs.push(ConfigError::Invalid {
+            key: "auth.broker.enabled".into(),
+            source: source_of(&sources, "auth.broker.enabled"),
+            reason: "the embedded OAuth broker has retired; configure an external issuer and remove auth.broker".into(),
+        });
     }
     if auth.api_tokens.prefix != "emcp_pat_" {
         errs.push(ConfigError::Invalid { key: "auth.api_tokens.prefix".into(), source: source_of(&sources,"auth.api_tokens.prefix"), reason: "prefix must be emcp_pat_".into() });

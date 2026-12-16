@@ -1,6 +1,6 @@
 # Run EMCP behind an external OAuth gateway
 
-Use this deployment when an external authorization server owns browser login. The embedded [WorkOS broker](auth.md#use-the-services-https-callback-for-workos-sign-in) remains available for existing installations. The two modes are mutually exclusive on one listener.
+Use this deployment when an external authorization server owns browser login. Existing deployments can follow the [embedded broker migration steps](auth.md#migrate-from-the-embedded-workos-broker).
 
 ```mermaid
 sequenceDiagram
@@ -90,5 +90,5 @@ Both arrays are required. Use empty arrays initially. The file limit is 1 MiB. A
 1. Preserve the old configuration, broker store and secrets. Back up the application database and realm state. Stage a second listener privately with separate gateway credentials. Keep administrative endpoints private.
 2. Check discovery, first and repeat desktop sign-in, refresh, owner continuity, another account's isolation, authenticated writes, optional reads, custom routes and SSE. Check existing and newly minted runners on both versions. Exercise direct-backend refusal, invalid credentials, revocation on a reused session, unavailable files and key rotation.
 3. Switch discovery and application traffic together. Expect desktop users to authenticate again because old broker grants are local to that broker. Drain old sessions. Monitor login failures, 401/403, 503, application refusals and latency separately.
-4. On an identity mismatch, missing data, login or runner regression, restore the previous route and discovery document together. Restore the prior configuration, including the embedded broker if used. Keep the token store current and carry forward revocations. Enforce any new subject blocks on the old path before restoring traffic. Reauthenticate clients and recheck both owners. No database rewrite is required for the mapping.
+4. On an identity mismatch, missing data, login or runner regression, restore the previous route and discovery document together. Restore the prior executable and configuration together if rolling back to the embedded broker. Keep the token store current and carry forward revocations. Enforce any new subject blocks on the old path before restoring traffic. Reauthenticate clients and recheck both owners. No database rewrite is required for the mapping.
 5. Keep the previous broker and credentials until the rollback window closes and all consumers have migrated.
