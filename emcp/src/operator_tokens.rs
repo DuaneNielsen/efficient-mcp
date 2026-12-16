@@ -110,7 +110,7 @@ async fn execute(app: &App, src: &ConfigSource, args: &[String]) -> Result<Value
         "list" => {
             let rows = store
                 .operator_list_tokens(
-                    issuer.clone(),
+                    issuer.to_owned(),
                     options.get("--subject").map(|s| (*s).to_owned()),
                 )
                 .await
@@ -124,11 +124,11 @@ async fn execute(app: &App, src: &ConfigSource, args: &[String]) -> Result<Value
                 .await
                 .map_err(|e| e.to_string())?
                 .filter(|r| {
-                    r.issuer == *issuer && options.get("--subject").is_none_or(|s| *s == r.subject)
+                    r.issuer == issuer && options.get("--subject").is_none_or(|s| *s == r.subject)
                 })
                 .ok_or("API token not found")?;
             store
-                .revoke_api_token(id.into(), issuer.clone(), record.subject, now())
+                .revoke_api_token(id.into(), issuer.to_owned(), record.subject, now())
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({"id":id}))

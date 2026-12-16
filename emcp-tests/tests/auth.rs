@@ -1000,6 +1000,36 @@ async fn external_gateway() {
     let bearer = format!("Bearer {}", new.sign("test", &claims));
     let auth = [(HOP, SECRET), ("authorization", bearer.as_str())];
     let pat = [(HOP, SECRET), ("authorization", runner.as_str())];
+    // Realms cannot authenticate with the old issuer's JWT, even for an existing owner.
+    assert_eq!(
+        rest.call("GET", "/custom", None, &[auth[0], ("authorization", &jwt)])
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        rest.call("GET", "/custom", None, &[auth[0], auth[0]])
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        rest.call("GET", "/custom", None, &[auth[0], auth[1], pat[1]])
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        rest.call(
+            "GET",
+            "/custom",
+            None,
+            &[auth[0], ("authorization", "Bearer emcp_pat_invalid")]
+        )
+        .await
+        .0,
+        401
+    );
     for path in [META, "/custom", "/_emcp/health", "/mcp"] {
         assert_eq!(
             rest.call("GET", path, None, &[("authorization", &bearer)])
@@ -1037,7 +1067,36 @@ async fn external_gateway() {
         m.call("identify", json!({}), Default::default()).await["structuredContent"]["identity"][0],
         "alice"
     );
-    for value in [json!(null), json!(42), json!(" "), json!(" alice")] {
+    let minted = m
+        .call(
+            "create_api_token",
+            json!({"label":"runner"}),
+            Default::default(),
+        )
+        .await;
+    let after = minted["structuredContent"]["token"].as_str().unwrap();
+    // Tokens issued on the new colour must still work on rollback.
+    assert_eq!(identify(&before, after, json!({})).await.status(), 200);
+    let mut second = claims.clone();
+    second["workos_id"] = json!("bob");
+    second["sub"] = json!("other-realm-id");
+    second["sid"] = json!("other-login");
+    let second = format!("Bearer {}", new.sign("test", &second));
+    let bob = [auth[0], ("authorization", second.as_str())];
+    assert_eq!(rest.call("GET", "/custom", None, &bob).await.1, "bob");
+    assert_eq!(
+        rest.call("POST", "/v1/list_api_tokens", Some(&json!({})), &bob)
+            .await
+            .1["tokens"],
+        json!([])
+    );
+    for value in [
+        json!(null),
+        json!(42),
+        json!(" "),
+        json!(" alice"),
+        json!("local"),
+    ] {
         claims["workos_id"] = value;
         let bad = format!("Bearer {}", new.sign("test", &claims));
         assert_eq!(
@@ -1072,6 +1131,7 @@ async fn external_gateway() {
     assert_eq!(rest.call("GET", "/custom", None, &pat).await.0, 200);
     fs::write(&revoked, r#"{"subjects":["alice"],"session_ids":[]}"#).unwrap();
     assert_eq!(rest.call("GET", "/custom", None, &pat).await.0, 401);
+    assert_eq!(rest.call("GET", "/custom", None, &bob).await.0, 200);
     fs::write(&revoked, "invalid").unwrap();
     assert_eq!(rest.call("GET", "/custom", None, &auth).await.0, 503);
     assert_eq!(
@@ -1080,4 +1140,33 @@ async fn external_gateway() {
     );
     fs::remove_file(hop).unwrap();
     assert_eq!(rest.call("GET", META, None, &auth).await.0, 503);
+}
+
+#[test]
+fn gateway_requires_complete_configuration() {
+    for (extra, field) in [
+        ("enabled: true", "hop_token_file"),
+        ("subject_claim: workos_id", "enabled"),
+        (
+            "enabled: true, identity_issuer: 'https://identity.example'",
+            "identity_issuer",
+        ),
+        ("enabled: true, subject_claim: ' '", "subject_claim"),
+    ] {
+        let source = ConfigSource {
+            base_yaml: Some(format!(
+                "auth: {{enabled: true, issuer: 'https://issuer.example', resource: '{RESOURCE}', gateway: {{{extra}}}}}"
+            )),
+            ..Default::default()
+        };
+        let errors = emcp::resolve_config(&app(), &source)
+            .err()
+            .expect("incomplete gateway configuration");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.to_string().contains(&format!("auth.gateway.{field}"))),
+            "{errors:?}"
+        );
+    }
 }

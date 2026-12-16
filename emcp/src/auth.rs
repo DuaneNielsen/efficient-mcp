@@ -296,7 +296,7 @@ impl Verifier {
             api_token: None,
             authenticated: true,
             subject,
-            issuer: c.identity_issuer().clone(),
+            issuer: c.identity_issuer().to_owned(),
             scopes,
             claims,
         })
@@ -445,7 +445,12 @@ pub(crate) async fn doctor(c: &AuthConfig) -> bool {
     let doc = verifier.discovery(c).await;
     let metadata = doc.is_some();
     let doc = doc.unwrap_or(Value::Null);
-    let keys = match doc["jwks_uri"].as_str().filter(|s| endpoint(s)) {
+    let jwks = if c.jwks_url.is_empty() {
+        doc["jwks_uri"].as_str().filter(|s| endpoint(s))
+    } else {
+        Some(c.jwks_url.as_str())
+    };
+    let keys = match jwks {
         Some(uri) => verifier.fetch::<JwkSet>(uri).await.is_some_and(|set| !set.keys.is_empty()),
         None => false,
     };
@@ -459,6 +464,12 @@ pub(crate) async fn doctor(c: &AuthConfig) -> bool {
     }
     if c.broker.enabled {
         println!("Broker callback: {}/oauth/workos/callback", crate::broker::issuer(c));
+    } else if c.gateway.enabled {
+        println!("Gateway admission enabled for all HTTP routes");
+        println!("Authorization server: {}", c.issuer);
+        println!("Identity issuer: {}", c.identity_issuer());
+        println!("Subject claim: {}", c.gateway.subject_claim);
+        println!("Revocation snapshot configured: {}", !c.gateway.revocations_file.is_empty());
     } else { println!("Reminder: tokens must carry aud equal to a configured audience. For WorkOS, register the MCP URL as a Resource Indicator and set it as default."); }
     metadata && keys && registration
 }

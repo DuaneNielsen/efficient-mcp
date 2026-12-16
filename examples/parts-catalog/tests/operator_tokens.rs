@@ -105,6 +105,19 @@ async fn operator_mint_list_revoke() {
         .await;
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["tokens"][0]["id"], id);
+    // The operator on the new colour can still administer pre-cutover runner tokens.
+    let hop = db.root().join("hop");
+    std::fs::write(&hop, "ab".repeat(32)).unwrap();
+    std::fs::set_permissions(&hop, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut migrated: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    migrated["auth"]["issuer"] = json!("https://login.example/realms/catalog");
+    migrated["auth"]["resource"] = json!("https://catalog.example/mcp");
+    migrated["auth"]["gateway"] = json!({
+        "enabled":true, "hop_token_file":hop, "subject_claim":"upstream_id",
+        "identity_issuer":"https://issuer.example"
+    });
+    std::fs::write(&config, migrated.to_string()).unwrap();
+    assert_eq!(parsed(&["list"])["tokens"][0]["id"], id);
     parsed(&["revoke", "--id", id]);
     assert_eq!(
         rest.call("POST", "/v1/list_api_tokens", Some(&body), &headers)

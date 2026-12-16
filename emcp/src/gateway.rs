@@ -115,7 +115,7 @@ pub(crate) fn validate(c: &AuthConfig) -> Result<(), (&'static str, &'static str
 }
 
 impl AuthConfig {
-    pub(crate) fn identity_issuer(&self) -> &String {
+    pub(crate) fn identity_issuer(&self) -> &str {
         if self.gateway.enabled && !self.gateway.identity_issuer.is_empty() {
             &self.gateway.identity_issuer
         } else {

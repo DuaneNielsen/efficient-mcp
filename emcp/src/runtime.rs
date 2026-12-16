@@ -256,7 +256,7 @@ pub async fn start(mut app: App, src: ConfigSource) -> Result<Server, StartupErr
         .await
         .map_err(|e| StartupError { phase: "bind", reason: format!("{bind}: {e}"), exit_code: 4, config_errors: vec![] })?;
     let addr = listener.local_addr().map_err(|e| StartupError { phase: "bind", reason: e.to_string(), exit_code: 4, config_errors: vec![] })?;
-    if !addr.ip().is_loopback() {
+    if !addr.ip().is_loopback() && !f.auth.enabled {
         tracing::warn!(target: "emcp", bind = %addr, "server bound to a non-loopback address: there is no authentication");
     }
     let router = crate::rest::router(rt.clone(), crate::mcp::router(rt.clone(), stop.child_token()));
