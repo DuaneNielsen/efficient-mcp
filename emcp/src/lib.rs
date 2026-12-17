@@ -25,7 +25,7 @@ mod gateway;
 mod api_tokens;
 mod operator_tokens;
 pub mod paging;
-pub use auth::{ApiTokenIdentity, Principal, AuthDecision, ToolCall};
+pub use auth::{ApiTokenIdentity, Principal, AuthDecision, RestAuthOutcome, ToolCall};
 pub use config::{AuthConfig, AuthMode, GatewayConfig};
 mod app;
 mod marketplace;

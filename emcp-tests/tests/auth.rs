@@ -1206,3 +1206,110 @@ async fn retired_broker_routes_are_absent() {
     assert_eq!(status, 200);
     assert_eq!(metadata["authorization_servers"], json!([issuer.url]));
 }
+
+#[tokio::test]
+async fn rest_authenticator_handles_cookie_auth_and_csrf_without_affecting_bearer_or_mcp() {
+    let issuer = Issuer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+    let app = AppBuilder::new(AppIdentity {
+        name: "test",
+        version: "1",
+        env_prefix: "T",
+        config_file: "test.yaml",
+        data_dir: "./data",
+    })
+    .handler(Identify)
+    .tool_with_rest(Write, axum::http::Method::PUT, "/records/{id}")
+    .rest_authenticator(move |method, _uri, headers| {
+        let calls_cb = calls_cb.clone();
+        async move {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            let cookie = headers
+                .get(axum::http::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if cookie != "tc_session=valid-sid" {
+                return RestAuthOutcome::Anonymous;
+            }
+            if matches!(method, axum::http::Method::PUT | axum::http::Method::POST) {
+                let sfs = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+                if sfs != Some("same-origin") {
+                    return RestAuthOutcome::Reject {
+                        status: axum::http::StatusCode::FORBIDDEN,
+                        code: "CSRF_REJECTED",
+                        message: "cross-site cookie write refused".into(),
+                    };
+                }
+            }
+            RestAuthOutcome::Authenticated(Principal {
+                api_token: None,
+                authenticated: true,
+                subject: "browser-alice".into(),
+                issuer: "https://auth.example".into(),
+                scopes: vec![],
+                claims: json!({"custom": "from-cookie", "sub": "oidc-alice"}),
+            })
+        }
+    })
+    .build()
+    .unwrap();
+
+    let cfg = TestConfig::default().yaml(&format!(
+        "auth:\n  enabled: true\n  mode: optional\n  issuer: {}\n  resource: {RESOURCE}\n",
+        issuer.url
+    ));
+    let s = TestServer::start(app, cfg).await;
+    let rest = s.rest();
+
+    // 1. Cookie on optional read route authenticates Principal.
+    let (status, body) = rest
+        .call("POST", "/v1/identify", Some(&json!({})), &[("cookie", "tc_session=valid-sid"), ("sec-fetch-site", "same-origin")])
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["identity"][0], "browser-alice");
+    assert_eq!(body["identity"][3], "from-cookie");
+    assert_eq!(body["identity"][4], true);
+
+    // 2. Cookie on REQUIRES_AUTH route with same-origin succeeds.
+    let (status, body) = rest
+        .call("PUT", "/records/r1", Some(&json!({})), &[("cookie", "tc_session=valid-sid"), ("sec-fetch-site", "same-origin")])
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["writer"], "browser-alice");
+    assert_eq!(body["authenticated"], true);
+
+    // 3. Cookie on REQUIRES_AUTH write without same-origin returns 403 CSRF_REJECTED.
+    let (status, body) = rest
+        .call("PUT", "/records/r1", Some(&json!({})), &[("cookie", "tc_session=valid-sid"), ("sec-fetch-site", "cross-site")])
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "CSRF_REJECTED");
+
+    // 4. Bearer token bypasses rest_authenticator completely.
+    let before = calls.load(Ordering::SeqCst);
+    let tok = issuer.sign("test", &issuer.claims());
+    let auth_hdr = format!("Bearer {tok}");
+    let (status, body) = rest
+        .call("PUT", "/records/r1", Some(&json!({})), &[("authorization", auth_hdr.as_str())])
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["writer"], "alice");
+    assert_eq!(calls.load(Ordering::SeqCst), before, "Bearer must bypass rest_authenticator");
+
+    // 5. MCP without Authorization does NOT invoke rest_authenticator.
+    let before_mcp = calls.load(Ordering::SeqCst);
+    let resp = reqwest::Client::new()
+        .post(&s.mcp_url)
+        .header("cookie", "tc_session=valid-sid")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-11-25")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(calls.load(Ordering::SeqCst), before_mcp, "MCP must not invoke rest_authenticator");
+
+    s.stop().await;
+}
