@@ -73,6 +73,12 @@ pub(crate) type RestAuthenticator = Arc<
         + Sync,
 >;
 
+pub(crate) type McpObserver = Arc<
+    dyn Fn(Arc<Principal>, &'static str) -> futures::future::BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
+
 pub(crate) type Authorizer = Arc<dyn Fn(&Principal, &ToolCall) -> AuthDecision + Send + Sync>;
 pub(crate) fn authorize(
     rt: &Runtime,

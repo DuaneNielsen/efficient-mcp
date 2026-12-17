@@ -1313,3 +1313,72 @@ async fn rest_authenticator_handles_cookie_auth_and_csrf_without_affecting_beare
 
     s.stop().await;
 }
+
+#[tokio::test]
+async fn mcp_observer_fires_on_successful_tools_list_and_tools_call_only() {
+    let issuer = Issuer::start().await;
+    let events = Arc::new(std::sync::Mutex::new(Vec::<(String, bool, &'static str)>::new()));
+    let ev_cb = events.clone();
+    let app = AppBuilder::new(AppIdentity {
+        name: "test",
+        version: "1",
+        env_prefix: "T",
+        config_file: "test.yaml",
+        data_dir: "./data",
+    })
+    .handler(Identify)
+    .tool_with_rest(Write, axum::http::Method::PUT, "/records/{id}")
+    .mcp_observer(move |p, method| {
+        let ev_cb = ev_cb.clone();
+        async move {
+            ev_cb.lock().unwrap().push((p.subject.clone(), p.authenticated, method));
+        }
+    })
+    .build()
+    .unwrap();
+
+    let cfg = TestConfig::default().yaml(&format!(
+        "auth:\n  enabled: true\n  mode: optional\n  issuer: {}\n  resource: {RESOURCE}\n",
+        issuer.url
+    ));
+    let s = TestServer::start(app, cfg).await;
+
+    let tok = issuer.sign("test", &issuer.claims());
+    let auth_hdr = format!("Bearer {tok}");
+
+    // 1. REST calls must NOT invoke mcp_observer.
+    let (status, _) = s.rest().call("PUT", "/records/r1", Some(&json!({})), &[("authorization", auth_hdr.as_str())]).await;
+    assert_eq!(status, 200);
+    assert!(events.lock().unwrap().is_empty(), "REST must not trigger mcp_observer");
+
+    // 2. Authenticated MCP tools/list and tools/call invoke mcp_observer with authenticated principal.
+    let mcp = s.mcp_with_headers(&[("authorization", auth_hdr.as_str())]).await;
+    let _tools = mcp.list_tools().await;
+    let _call = mcp.call("identify", json!({}), Default::default()).await;
+    {
+        let log = events.lock().unwrap();
+        assert!(
+            log.iter().any(|(sub, auth, m)| sub == "alice" && *auth && *m == "tools/list"),
+            "expected authenticated tools/list observation, got {log:?}"
+        );
+        assert!(
+            log.iter().any(|(sub, auth, m)| sub == "alice" && *auth && *m == "tools/call"),
+            "expected authenticated tools/call observation, got {log:?}"
+        );
+    }
+
+    // 3. Unauthenticated MCP call to REQUIRES_AUTH tool returns 401 and must NOT trigger observer.
+    let before_unauth = events.lock().unwrap().len();
+    let resp = reqwest::Client::new()
+        .post(&s.mcp_url)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-11-25")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(events.lock().unwrap().len(), before_unauth);
+
+    s.stop().await;
+}

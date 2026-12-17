@@ -689,6 +689,7 @@ impl McpServer {
         let rid = ctx.request_id.id.clone();
         let corr = ctx.correlation_id.clone();
         let session = ctx.session.as_ref().map(|s| s.as_str().to_string());
+        let principal = ctx.principal.clone();
         let mut outcome = crate::telemetry::RequestOutcome::Ok;
         let mut err_code: Option<String> = None;
         let resp: CallToolResponse = if let Some(e) = crate::auth::authorize(rt, ctx.principal(), &entry, &args) {
@@ -782,6 +783,11 @@ impl McpServer {
             duration_ms: elapsed_ms,
         }
         .emit(&span, outcome, err_code.as_deref());
+        if outcome == crate::telemetry::RequestOutcome::Ok
+            && let Some(obs) = &rt.mcp_observer
+        {
+            obs(principal, "tools/call").await;
+        }
         resp
     }
 }
@@ -803,9 +809,18 @@ impl ServerHandler for McpServer {
         config
     }
 
-    async fn list_tools(&self, _r: Option<PaginatedRequestParams>, _c: McpContext<RoleServer>) -> Result<ListToolsResult, McpError> {
+    async fn list_tools(&self, _r: Option<PaginatedRequestParams>, c: McpContext<RoleServer>) -> Result<ListToolsResult, McpError> {
         let mut r = ListToolsResult::default();
         r.tools = self.tools();
+        if let Some(obs) = &self.rt.mcp_observer {
+            let principal = c
+                .extensions
+                .get::<axum::http::request::Parts>()
+                .and_then(|p| p.extensions.get::<Arc<crate::Principal>>())
+                .cloned()
+                .unwrap_or_else(|| Arc::new(crate::Principal::local(&self.rt.config.framework.auth.default_user)));
+            obs(principal, "tools/list").await;
+        }
         Ok(r)
     }
 
