@@ -198,7 +198,15 @@ pub(crate) async fn serve_entry(rt: Arc<Runtime>, entry: Arc<Entry>, ctx: Reques
     }
     .emit(&span, outcome, err_code.as_deref());
     rt.counters.request_duration_ms_sum.fetch_add(elapsed_ms, Ordering::Relaxed);
-    rt.request_duration.record(started.elapsed().as_secs_f64() * 1000.0, &[opentelemetry::KeyValue::new("protocol", "rest"), opentelemetry::KeyValue::new("handler", entry.name)]);
+    let metric_outcome = crate::telemetry::RequestOutcome::from_status(resp.status()).metric_label();
+    rt.request_duration.record(
+        started.elapsed().as_secs_f64() * 1000.0,
+        &[
+            opentelemetry::KeyValue::new("protocol", "rest"),
+            opentelemetry::KeyValue::new("handler", entry.name),
+            opentelemetry::KeyValue::new("outcome", metric_outcome),
+        ],
+    );
     measure_response(resp, span, is_head)
 }
 
@@ -389,9 +397,14 @@ async fn serve_http_hook(State(rt): State<Arc<Runtime>>, Path(event): Path<Strin
     }
     .emit(&span, outcome, err_code.as_deref());
     rt.counters.request_duration_ms_sum.fetch_add(elapsed_ms, Ordering::Relaxed);
+    let metric_outcome = crate::telemetry::RequestOutcome::from_status(resp.status()).metric_label();
     rt.request_duration.record(
         started.elapsed().as_secs_f64() * 1000.0,
-        &[opentelemetry::KeyValue::new("protocol", "hook"), opentelemetry::KeyValue::new("handler", event)],
+        &[
+            opentelemetry::KeyValue::new("protocol", "hook"),
+            opentelemetry::KeyValue::new("handler", event),
+            opentelemetry::KeyValue::new("outcome", metric_outcome),
+        ],
     );
     resp
 }
@@ -574,6 +587,7 @@ async fn trace_custom_http(
         use tracing_opentelemetry::OpenTelemetrySpanExt as _;
         span.set_status(opentelemetry::trace::Status::error(format!("HTTP {}", status.as_u16())));
     }
+    let outcome = crate::telemetry::RequestOutcome::from_status(status);
     crate::telemetry::RequestLog {
         protocol: "rest",
         handler: &handler_label,
@@ -584,13 +598,14 @@ async fn trace_custom_http(
         trace_id: tid.as_deref(),
         duration_ms: elapsed_ms,
     }
-    .emit(&span, crate::telemetry::RequestOutcome::from_status(status), None);
+    .emit(&span, outcome, None);
     rt.counters.request_duration_ms_sum.fetch_add(elapsed_ms, Ordering::Relaxed);
     rt.request_duration.record(
         started.elapsed().as_secs_f64() * 1000.0,
         &[
             opentelemetry::KeyValue::new("protocol", "rest"),
             opentelemetry::KeyValue::new("handler", handler_label),
+            opentelemetry::KeyValue::new("outcome", outcome.metric_label()),
         ],
     );
     measure_response(resp, span, method == "HEAD")

@@ -260,6 +260,15 @@ impl RequestOutcome {
         }
     }
 
+    /// Low-cardinality `outcome` attribute for the `emcp.request.duration` OTLP histogram.
+    pub(crate) fn metric_label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Refused => "client_error",
+            Self::Failed => "server_error",
+        }
+    }
+
     pub(crate) fn record(self, span: &tracing::Span, message: &str) {
         span.record("outcome", self.as_str());
         if self == Self::Failed {
@@ -311,5 +320,24 @@ pub(crate) fn meter(guard: &TelemetryGuard, app_name: &'static str) -> opentelem
     match &guard.meter {
         Some(m) => m.meter(app_name),
         None => opentelemetry::global::meter(app_name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RequestOutcome;
+
+    #[test]
+    fn request_outcome_metric_labels_are_low_cardinality() {
+        assert_eq!(RequestOutcome::from_status(http::StatusCode::OK).metric_label(), "ok");
+        assert_eq!(RequestOutcome::from_status(http::StatusCode::CREATED).metric_label(), "ok");
+        assert_eq!(RequestOutcome::from_status(http::StatusCode::FOUND).metric_label(), "ok");
+        assert_eq!(RequestOutcome::from_status(http::StatusCode::BAD_REQUEST).metric_label(), "client_error");
+        assert_eq!(RequestOutcome::from_status(http::StatusCode::UNAUTHORIZED).metric_label(), "client_error");
+        assert_eq!(RequestOutcome::from_status(http::StatusCode::NOT_FOUND).metric_label(), "client_error");
+        assert_eq!(RequestOutcome::from_status(http::StatusCode::INTERNAL_SERVER_ERROR).metric_label(), "server_error");
+        assert_eq!(RequestOutcome::from_status(http::StatusCode::SERVICE_UNAVAILABLE).metric_label(), "server_error");
+        assert_eq!(RequestOutcome::from_error_kind("InvalidInput").metric_label(), "client_error");
+        assert_eq!(RequestOutcome::from_error_kind("Internal").metric_label(), "server_error");
     }
 }
