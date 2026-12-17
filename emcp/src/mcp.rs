@@ -685,7 +685,12 @@ impl McpServer {
         }
         rt.counters.requests.fetch_add(1, Ordering::Relaxed);
         let started = std::time::Instant::now();
-        let _rec = RecordOnDrop(rt.request_duration.clone(), started, entry.name);
+        let mut rec = RecordOnDrop {
+            hist: rt.request_duration.clone(),
+            started,
+            handler: entry.name,
+            outcome: crate::telemetry::RequestOutcome::Failed,
+        };
         let rid = ctx.request_id.id.clone();
         let corr = ctx.correlation_id.clone();
         let session = ctx.session.as_ref().map(|s| s.as_str().to_string());
@@ -783,6 +788,7 @@ impl McpServer {
             duration_ms: elapsed_ms,
         }
         .emit(&span, outcome, err_code.as_deref());
+        rec.outcome = outcome;
         if outcome == crate::telemetry::RequestOutcome::Ok
             && let Some(obs) = &rt.mcp_observer
         {
@@ -962,10 +968,22 @@ impl ServerHandler for McpServer {
 }
 
 /// Records `emcp.request.duration` for an MCP call when the call future completes.
-struct RecordOnDrop(opentelemetry::metrics::Histogram<f64>, std::time::Instant, &'static str);
+struct RecordOnDrop {
+    hist: opentelemetry::metrics::Histogram<f64>,
+    started: std::time::Instant,
+    handler: &'static str,
+    outcome: crate::telemetry::RequestOutcome,
+}
 impl Drop for RecordOnDrop {
     fn drop(&mut self) {
-        self.0.record(self.1.elapsed().as_secs_f64() * 1000.0, &[opentelemetry::KeyValue::new("protocol", "mcp"), opentelemetry::KeyValue::new("handler", self.2)]);
+        self.hist.record(
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            &[
+                opentelemetry::KeyValue::new("protocol", "mcp"),
+                opentelemetry::KeyValue::new("handler", self.handler),
+                opentelemetry::KeyValue::new("outcome", self.outcome.metric_label()),
+            ],
+        );
     }
 }
 

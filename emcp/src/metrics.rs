@@ -134,6 +134,15 @@ impl Metrics {
     pub fn add_counter(&self, name: &'static str, value: u64) {
         self.cached_counter(name).add(value, &[]);
     }
+    /// Increments a monotonic u64 counter by `delta` with low-cardinality static string
+    /// attributes, using any caller-chosen metric name (e.g. `theorycraft.upstream.errors`).
+    pub fn add_counter_with_attrs(&self, name: &'static str, delta: u64, attrs: &[(&'static str, &'static str)]) {
+        let kvs: Vec<opentelemetry::KeyValue> = attrs
+            .iter()
+            .map(|&(k, v)| opentelemetry::KeyValue::new(k, v))
+            .collect();
+        self.cached_counter(name).add(delta, &kvs);
+    }
     pub(crate) fn cached_counter(&self, name: &'static str) -> Counter<u64> {
         let mut c = self.cache.lock().unwrap();
         if let Some(Instr::C(x)) = c.get(name) {
@@ -162,5 +171,18 @@ impl Metrics {
         let x = self.meter.i64_gauge(name).build();
         c.insert(name, Instr::G(x.clone()));
         x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Metrics;
+
+    #[test]
+    fn add_counter_with_attrs_allows_custom_prefix_and_caches() {
+        let m = Metrics::new(opentelemetry::global::meter("test-metrics"));
+        m.add_counter_with_attrs("theorycraft.upstream.errors", 1, &[("service", "jev"), ("reason", "timeout")]);
+        m.add_counter_with_attrs("theorycraft.upstream.errors", 2, &[("service", "keycloak"), ("reason", "http_5xx")]);
+        assert!(m.cache.lock().unwrap().contains_key("theorycraft.upstream.errors"));
     }
 }
