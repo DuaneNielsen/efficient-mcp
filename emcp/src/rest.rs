@@ -641,9 +641,12 @@ pub(crate) fn router(rt: Arc<Runtime>, mcp: MethodRouter<()>) -> Router {
     let mut transport = Router::new().route(&mcp_path, mcp);
     let mut public = Router::new().route("/_emcp/health", get(health));
     if c.enabled {
-        let layer = axum::middleware::from_fn_with_state(rt.clone(), crate::auth::authenticate);
-        if c.protect.iter().any(|s| s == "rest") { outer = outer.layer(layer.clone()); }
-        if c.protect.iter().any(|s| s == "mcp") { transport = transport.layer(layer); }
+        if c.protect.iter().any(|s| s == "rest") {
+            outer = outer.layer(axum::middleware::from_fn_with_state(rt.clone(), crate::auth::authenticate_rest));
+        }
+        if c.protect.iter().any(|s| s == "mcp") {
+            transport = transport.layer(axum::middleware::from_fn_with_state(rt.clone(), crate::auth::authenticate));
+        }
         let base = "/.well-known/oauth-protected-resource";
         let paths = [base.to_owned(), format!("{base}{mcp_path}"), crate::auth::metadata_path(&c.resource)];
         for path in paths.into_iter().collect::<std::collections::BTreeSet<_>>() {

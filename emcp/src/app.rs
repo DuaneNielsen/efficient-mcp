@@ -204,6 +204,7 @@ pub struct AppBuilder {
     link_types: Vec<LinkType>,
     hooks: Vec<Arc<dyn ErasedHook>>,
     authorizer: Option<crate::auth::Authorizer>,
+    rest_authenticator: Option<crate::auth::RestAuthenticator>,
     http_hooks: Vec<HttpHookEntry>,
     custom_routers: Vec<CustomRouterFn>,
     deliver: Option<Arc<ErasedDeliver>>,
@@ -229,6 +230,7 @@ pub struct App {
     pub(crate) link_types: Arc<Vec<LinkType>>,
     pub(crate) hooks: Arc<Vec<Arc<dyn ErasedHook>>>,
     pub(crate) authorizer: Option<crate::auth::Authorizer>,
+    pub(crate) rest_authenticator: Option<crate::auth::RestAuthenticator>,
     pub(crate) http_hooks: Arc<Vec<HttpHookEntry>>,
     pub(crate) custom_routers: Arc<Vec<CustomRouterFn>>,
     pub(crate) deliver: Option<Arc<ErasedDeliver>>,
@@ -319,6 +321,18 @@ impl AppBuilder {
         self
     }
 
+    /// Registers a fallback authenticator for REST requests that carry no `Authorization` header
+    /// (for example, server-side browser session cookies with CSRF enforcement). Never invoked when
+    /// `Authorization` is present or on MCP requests.
+    pub fn rest_authenticator<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(http::Method, http::Uri, http::HeaderMap) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::RestAuthOutcome> + Send + 'static,
+    {
+        self.rest_authenticator = Some(Arc::new(move |m, u, h| Box::pin(f(m, u, h))));
+        self
+    }
+
     pub fn new(identity: AppIdentity) -> AppBuilder {
         AppBuilder {
             identity,
@@ -329,6 +343,7 @@ impl AppBuilder {
             link_types: vec![],
             hooks: vec![],
             authorizer: None,
+            rest_authenticator: None,
             http_hooks: vec![],
             custom_routers: vec![],
             deliver: None,
@@ -682,6 +697,7 @@ impl AppBuilder {
             link_types: Arc::new(self.link_types),
             hooks: Arc::new(self.hooks),
             authorizer: self.authorizer,
+            rest_authenticator: self.rest_authenticator,
             http_hooks: Arc::new(self.http_hooks),
             custom_routers: Arc::new(self.custom_routers),
             deliver: self.deliver,

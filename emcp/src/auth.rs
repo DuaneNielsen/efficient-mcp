@@ -57,6 +57,22 @@ pub enum AuthDecision {
     DenyWithCode { code: ErrorCode, message: String, details: Option<Value> },
 }
 
+/// Result of an application-provided fallback REST authenticator (`AppBuilder::rest_authenticator`).
+pub enum RestAuthOutcome {
+    /// No fallback credential was present or valid; proceed with standard anonymous/challenge handling.
+    Anonymous,
+    /// Request authenticated as the returned [`Principal`].
+    Authenticated(Principal),
+    /// Reject the request immediately with the given HTTP status, error code and message.
+    Reject { status: StatusCode, code: &'static str, message: String },
+}
+
+pub(crate) type RestAuthenticator = Arc<
+    dyn Fn(http::Method, http::Uri, HeaderMap) -> futures::future::BoxFuture<'static, RestAuthOutcome>
+        + Send
+        + Sync,
+>;
+
 pub(crate) type Authorizer = Arc<dyn Fn(&Principal, &ToolCall) -> AuthDecision + Send + Sync>;
 pub(crate) fn authorize(
     rt: &Runtime,
@@ -386,16 +402,60 @@ fn challenge(rt: &Runtime, headers: &HeaderMap, error: Option<&str>, handler: Op
     response
 }
 
+pub(crate) async fn authenticate_rest(
+    State(rt): State<Arc<Runtime>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    authenticate_inner(rt, req, next, true).await
+}
+
 pub(crate) async fn authenticate(
     State(rt): State<Arc<Runtime>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    authenticate_inner(rt, req, next, false).await
+}
+
+async fn authenticate_inner(
+    rt: Arc<Runtime>,
     mut req: Request,
     next: Next,
+    allow_rest_fallback: bool,
 ) -> Response {
     let c = &rt.config.framework.auth;
     if req.headers().get_all(header::AUTHORIZATION).iter().count() > 1 {
         return challenge(&rt, req.headers(), Some("invalid_token"), None);
     }
     let Some(raw) = req.headers_mut().remove(header::AUTHORIZATION) else {
+        if allow_rest_fallback
+            && let Some(fallback) = &rt.rest_authenticator
+        {
+            match fallback(req.method().clone(), req.uri().clone(), req.headers().clone()).await {
+                RestAuthOutcome::Authenticated(p) => {
+                    match crate::gateway::revoked(c, &p).await {
+                        Ok(false) => {}
+                        Ok(true) => return challenge(&rt, req.headers(), Some("invalid_token"), None),
+                        Err(()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
+                    let principal = Arc::new(p);
+                    req.extensions_mut().insert(principal.clone());
+                    return HTTP_PRINCIPAL.scope(principal, next.run(req)).await;
+                }
+                RestAuthOutcome::Reject { status, code, message } => {
+                    let e = AppError::domain(ErrorCode::new(code), message).with_http_status(status);
+                    let rid = req
+                        .headers()
+                        .get("x-request-id")
+                        .and_then(|h| h.to_str().ok())
+                        .map(RequestId::supplied)
+                        .unwrap_or_else(RequestId::generate);
+                    return error_response(&rt, &e, rid.as_str(), None);
+                }
+                RestAuthOutcome::Anonymous => {}
+            }
+        }
         if c.mode == crate::AuthMode::Optional {
             let principal = Arc::new(Principal::local(&c.default_user));
             req.extensions_mut().insert(principal.clone());
