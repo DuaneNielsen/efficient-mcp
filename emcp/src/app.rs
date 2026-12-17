@@ -205,6 +205,7 @@ pub struct AppBuilder {
     hooks: Vec<Arc<dyn ErasedHook>>,
     authorizer: Option<crate::auth::Authorizer>,
     rest_authenticator: Option<crate::auth::RestAuthenticator>,
+    mcp_observer: Option<crate::auth::McpObserver>,
     http_hooks: Vec<HttpHookEntry>,
     custom_routers: Vec<CustomRouterFn>,
     deliver: Option<Arc<ErasedDeliver>>,
@@ -231,6 +232,7 @@ pub struct App {
     pub(crate) hooks: Arc<Vec<Arc<dyn ErasedHook>>>,
     pub(crate) authorizer: Option<crate::auth::Authorizer>,
     pub(crate) rest_authenticator: Option<crate::auth::RestAuthenticator>,
+    pub(crate) mcp_observer: Option<crate::auth::McpObserver>,
     pub(crate) http_hooks: Arc<Vec<HttpHookEntry>>,
     pub(crate) custom_routers: Arc<Vec<CustomRouterFn>>,
     pub(crate) deliver: Option<Arc<ErasedDeliver>>,
@@ -333,6 +335,18 @@ impl AppBuilder {
         self
     }
 
+    /// Registers an observer invoked after a successful MCP `tools/list` or `tools/call` request.
+    /// Receives the caller's `Principal` and the MCP method name (`"tools/list"` or `"tools/call"`).
+    /// Not invoked on REST requests, auth failures, or tool errors/refusals.
+    pub fn mcp_observer<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Arc<crate::Principal>, &'static str) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.mcp_observer = Some(Arc::new(move |p, method| Box::pin(f(p, method))));
+        self
+    }
+
     pub fn new(identity: AppIdentity) -> AppBuilder {
         AppBuilder {
             identity,
@@ -344,6 +358,7 @@ impl AppBuilder {
             hooks: vec![],
             authorizer: None,
             rest_authenticator: None,
+            mcp_observer: None,
             http_hooks: vec![],
             custom_routers: vec![],
             deliver: None,
@@ -698,6 +713,7 @@ impl AppBuilder {
             hooks: Arc::new(self.hooks),
             authorizer: self.authorizer,
             rest_authenticator: self.rest_authenticator,
+            mcp_observer: self.mcp_observer,
             http_hooks: Arc::new(self.http_hooks),
             custom_routers: Arc::new(self.custom_routers),
             deliver: self.deliver,

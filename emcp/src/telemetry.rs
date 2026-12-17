@@ -164,7 +164,9 @@ pub(crate) fn init(cfg: &FrameworkConfig, app_name: &str, fields: &[&'static str
             let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(mexp)
                 .with_interval(Duration::from_millis(t.metrics.interval))
                 .build();
-            guard.meter = Some(SdkMeterProvider::builder().with_reader(reader).build());
+            let provider = SdkMeterProvider::builder().with_reader(reader).build();
+            opentelemetry::global::set_meter_provider(provider.clone());
+            guard.meter = Some(provider);
         }
     }
     let registry = tracing_subscriber::registry().with(filter(&t.log.level));

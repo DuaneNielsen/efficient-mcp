@@ -129,6 +129,11 @@ impl Metrics {
         Self::check(name);
         self.cached_counter(name)
     }
+    /// Increments a monotonic u64 counter by `value` with zero attributes/labels, using any
+    /// caller-chosen metric name (e.g. `theorycraft.onboarding.signup_new`).
+    pub fn add_counter(&self, name: &'static str, value: u64) {
+        self.cached_counter(name).add(value, &[]);
+    }
     pub(crate) fn cached_counter(&self, name: &'static str) -> Counter<u64> {
         let mut c = self.cache.lock().unwrap();
         if let Some(Instr::C(x)) = c.get(name) {
