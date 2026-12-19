@@ -673,7 +673,7 @@ impl McpServer {
         }
     }
 
-    async fn call(&self, entry: Arc<Entry>, ctx: RequestContext, args: Value, tasks_ok: bool) -> CallToolResponse {
+    async fn call(&self, entry: Arc<Entry>, ctx: RequestContext, args: Value, tasks_ok: bool) -> Result<CallToolResponse, McpError> {
         let rt = &self.rt;
         let span = tracing::info_span!("emcp.request", protocol = "mcp", subject = ctx.principal().subject.as_str(), handler = entry.name,
             session = ctx.session.as_ref().map(|s| s.as_str()).unwrap_or(""), request_id = %ctx.request_id,
@@ -697,6 +697,7 @@ impl McpServer {
         let principal = ctx.principal.clone();
         let mut outcome = crate::telemetry::RequestOutcome::Ok;
         let mut err_code: Option<String> = None;
+        let mut protocol_error = None;
         let resp: CallToolResponse = if let Some(e) = crate::auth::authorize(rt, ctx.principal(), &entry, &args) {
             outcome = crate::telemetry::record_error(&span, &e);
             err_code = Some(e.code.as_str().to_string());
@@ -773,7 +774,9 @@ impl McpServer {
                 Err(e) => {
                     outcome = crate::telemetry::record_error(&span, &e);
                     err_code = Some(e.code.as_str().to_string());
-                    entry.erased.mcp_result(&input, self.error_result(&e, &rid, tid.as_deref())).into()
+                    protocol_error=entry.erased.mcp_protocol_error(&input,&e);
+                    let result=self.error_result(&e,&rid,tid.as_deref());
+                    if protocol_error.is_some(){result.into()}else{entry.erased.mcp_result(&input,result).into()}
                 }
             }
         };
@@ -795,7 +798,7 @@ impl McpServer {
         {
             obs(principal, "tools/call").await;
         }
-        resp
+        match protocol_error {Some(error)=>Err(error),None=>Ok(resp)}
     }
 }
 
@@ -846,7 +849,7 @@ impl ServerHandler for McpServer {
             }
         };
         let args = Value::Object(request.arguments.clone().unwrap_or_default());
-        Ok(self.call(entry, ctx, args, tasks_ok).await)
+        self.call(entry, ctx, args, tasks_ok).await
     }
 
     async fn get_task(&self, request: GetTaskParams, context: McpContext<RoleServer>) -> Result<GetTaskResult, McpError> {

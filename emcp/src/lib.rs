@@ -97,3 +97,6 @@ pub fn set_open_fault(on: bool) {
 
 /// MCP wire result accepted by [`Handler::mcp_result`].
 pub use rmcp::model::CallToolResult as McpToolResult;
+
+/// JSON-RPC error accepted by [`Handler::mcp_protocol_error`].
+pub use rmcp::ErrorData as McpProtocolError;
