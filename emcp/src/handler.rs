@@ -94,6 +94,12 @@ pub trait Handler: Send + Sync + 'static {
     fn mcp_result(&self, _input: &Value, result: crate::McpToolResult) -> crate::McpToolResult {
         result
     }
+    /// Return a JSON-RPC protocol error for an immediate handler error. `None` keeps
+    /// the normal tool-error result (including `mcp_result` formatting). Framework
+    /// authorization failures and asynchronous tasks retain their normal handling.
+    fn mcp_protocol_error(&self, _input: &Value, _error: &AppError) -> Option<crate::McpProtocolError> {
+        None
+    }
     /// Summary returned with a spilled long-running result (for example a count).
     fn summarize(&self, _output: &Self::Output) -> Value {
         Value::Null
@@ -110,6 +116,7 @@ pub(crate) struct ErasedOutput {
 /// Object-safe view of a handler, used by the protocol adapters and the task registry.
 pub(crate) trait ErasedHandler: Send + Sync {
     fn mcp_result(&self, input: &Value, result: crate::McpToolResult) -> crate::McpToolResult;
+    fn mcp_protocol_error(&self, input: &Value, error: &AppError) -> Option<crate::McpProtocolError>;
     fn call_value(&self, ctx: RequestContext, input: Value) -> BoxFuture<'static, AppResult<ErasedOutput>>;
 }
 
@@ -123,6 +130,9 @@ struct Erased<H: Handler> {
 }
 
 impl<H: Handler> ErasedHandler for Erased<H> {
+    fn mcp_protocol_error(&self, input: &Value, error: &AppError) -> Option<crate::McpProtocolError> {
+        self.h.mcp_protocol_error(input,error)
+    }
     fn mcp_result(&self, input: &Value, result: crate::McpToolResult) -> crate::McpToolResult {
         self.h.mcp_result(input, result)
     }

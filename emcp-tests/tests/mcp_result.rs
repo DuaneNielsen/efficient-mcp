@@ -10,11 +10,21 @@ impl Handler for Formatted {
     const DESCRIPTION: &'static str = "Custom result";
     const SESSION: SessionUse = SessionUse::None;
     async fn call(&self, _: &RequestContext, input: Value) -> AppResult<Value> {
-        if input["fail"] == true {
+        if input["protocol"] == true {
+            Err(AppError::internal(std::io::Error::other("handler failed")))
+        } else if input["fail"] == true {
             Err(AppError::invalid_input("refused"))
         } else {
             Ok(json!({"answer":42}))
         }
+    }
+    fn mcp_protocol_error(&self, input: &Value, _error: &AppError) -> Option<McpProtocolError> {
+        (input["protocol"] == true).then(|| {
+            McpProtocolError::internal_error(
+                "caller-safe protocol failure",
+                Some(json!({"tag":input["tag"]})),
+            )
+        })
     }
     fn mcp_result(&self, input: &Value, result: McpToolResult) -> McpToolResult {
         let v = serde_json::to_value(result).unwrap();
@@ -84,4 +94,29 @@ async fn success_and_error_are_formatted_only_over_mcp() {
     let ordinary = m.call("standard", json!({}), CallMeta::default()).await;
     assert_eq!(ordinary["structuredContent"], json!({"answer":42}));
     assert_eq!(ordinary["content"][0]["text"], "{\"answer\":42}");
+}
+
+#[tokio::test]
+async fn protocol_errors_preserve_json_rpc_code_message_and_data_without_changing_rest() {
+    let s = TestServer::start(app(), TestConfig::default()).await;
+    let m = s.mcp(None).await;
+    let error = m
+        .call(
+            "formatted",
+            json!({"protocol":true,"tag":"p"}),
+            CallMeta::default(),
+        )
+        .await;
+    assert_eq!(
+        error["jsonrpc_error"],
+        json!({"code":-32603,"message":"caller-safe protocol failure","data":{"tag":"p"}})
+    );
+    let (status, error) = s
+        .rest()
+        .post("/v1/formatted", &json!({"protocol":true}), None)
+        .await;
+    assert_eq!(status, 500);
+    assert_eq!(error["error"]["code"], "INTERNAL");
+    let ordinary = m.call("standard", json!({}), CallMeta::default()).await;
+    assert_eq!(ordinary["structuredContent"], json!({"answer":42}));
 }
