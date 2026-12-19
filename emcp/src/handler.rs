@@ -88,6 +88,12 @@ pub trait Handler: Send + Sync + 'static {
     fn raw_output_schema() -> Option<Value> {
         None
     }
+    /// Customize the wire result of an immediate MCP handler invocation, including handler
+    /// errors. REST and direct composition retain their normal typed results. Framework
+    /// authorization failures and task tickets keep the framework's standard envelope.
+    fn mcp_result(&self, _input: &Value, result: crate::McpToolResult) -> crate::McpToolResult {
+        result
+    }
     /// Summary returned with a spilled long-running result (for example a count).
     fn summarize(&self, _output: &Self::Output) -> Value {
         Value::Null
@@ -103,6 +109,7 @@ pub(crate) struct ErasedOutput {
 
 /// Object-safe view of a handler, used by the protocol adapters and the task registry.
 pub(crate) trait ErasedHandler: Send + Sync {
+    fn mcp_result(&self, input: &Value, result: crate::McpToolResult) -> crate::McpToolResult;
     fn call_value(&self, ctx: RequestContext, input: Value) -> BoxFuture<'static, AppResult<ErasedOutput>>;
 }
 
@@ -116,6 +123,9 @@ struct Erased<H: Handler> {
 }
 
 impl<H: Handler> ErasedHandler for Erased<H> {
+    fn mcp_result(&self, input: &Value, result: crate::McpToolResult) -> crate::McpToolResult {
+        self.h.mcp_result(input, result)
+    }
     fn call_value(&self, ctx: RequestContext, input: Value) -> BoxFuture<'static, AppResult<ErasedOutput>> {
         let h = self.h.clone();
         let over: Option<TypedOverride<H>> =

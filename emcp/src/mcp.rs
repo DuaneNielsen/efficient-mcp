@@ -767,12 +767,13 @@ impl McpServer {
                 }
             }
         } else {
+            let input = args.clone();
             match entry.invoke(ctx, args).instrument(span.clone()).await {
-                Ok(out) => tool_result(out.value).into(),
+                Ok(out) => entry.erased.mcp_result(&input, tool_result(out.value)).into(),
                 Err(e) => {
                     outcome = crate::telemetry::record_error(&span, &e);
                     err_code = Some(e.code.as_str().to_string());
-                    self.error_result(&e, &rid, tid.as_deref()).into()
+                    entry.erased.mcp_result(&input, self.error_result(&e, &rid, tid.as_deref())).into()
                 }
             }
         };
