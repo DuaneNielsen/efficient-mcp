@@ -94,3 +94,6 @@ pub use url::{self, Url};
 pub fn set_open_fault(on: bool) {
     store::OPEN_FAULT.store(on, std::sync::atomic::Ordering::SeqCst);
 }
+
+/// MCP wire result accepted by [`Handler::mcp_result`].
+pub use rmcp::model::CallToolResult as McpToolResult;
