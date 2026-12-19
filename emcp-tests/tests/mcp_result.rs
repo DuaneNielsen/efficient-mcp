@@ -11,7 +11,7 @@ impl Handler for Formatted {
     const SESSION: SessionUse = SessionUse::None;
     async fn call(&self, _: &RequestContext, input: Value) -> AppResult<Value> {
         if input["protocol"] == true {
-            Err(AppError::internal("handler failed"))
+            Err(AppError::internal(std::io::Error::other("handler failed")))
         } else if input["fail"] == true {
             Err(AppError::invalid_input("refused"))
         } else {
