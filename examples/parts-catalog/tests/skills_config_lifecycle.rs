@@ -11,10 +11,10 @@ async fn skills_are_listed_and_served_as_resources() {
     let s = server().await;
     let m = s.mcp(None).await;
     let res = m.list_resources().await;
-    assert_eq!(res.len(), 1);
-    assert_eq!(res[0]["uri"], "skill://catalog-basics/SKILL.md");
-    assert_eq!(res[0]["mimeType"], "text/markdown");
-    assert_eq!(res[0]["description"], "How to record parts and assemblies and compute a bill of materials.");
+    assert_eq!(res.len(), 2, "one app skill and the built-in OpenAPI resource");
+    let skill = res.iter().find(|item| item["uri"] == "skill://catalog-basics/SKILL.md").unwrap();
+    assert_eq!(skill["mimeType"], "text/markdown");
+    assert_eq!(skill["description"], "How to record parts and assemblies and compute a bill of materials.");
     let r = m.read_resource("skill://catalog-basics/SKILL.md").await;
     let text = r["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("---\nname: catalog-basics\ndescription: "), "{text}");

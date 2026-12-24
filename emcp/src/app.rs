@@ -698,9 +698,6 @@ impl AppBuilder {
         let skill_catalog = self.skill_dirs.map(|dirs| crate::skills::Catalog::build(&self.skills, dirs))
             .transpose()?.map(Arc::new);
         let mut resource_uris = HashSet::new();
-        if self.enable_api_discovery {
-            resource_uris.insert("emcp://openapi");
-        }
         for r in &self.resources {
             if r.uri.starts_with("skill://") || !r.uri.contains("://") {
                 return Err(BuildError::InvalidResourceUri(r.uri.into()));

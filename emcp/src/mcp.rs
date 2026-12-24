@@ -956,7 +956,7 @@ impl ServerHandler for McpServer {
             }).collect()
         };
         out.resources = skills.into_iter()
-            .chain(self.rt.enable_api_discovery.then(|| {
+            .chain((self.rt.enable_api_discovery && !self.rt.resources.iter().any(|x| x.uri == "emcp://openapi")).then(|| {
                 let mut r = Resource::new("emcp://openapi", "openapi");
                 r.description = Some("OpenAPI 3.1 document for this application's registered REST operations".into());
                 r.mime_type = Some("application/json".into());
@@ -974,7 +974,7 @@ impl ServerHandler for McpServer {
 
     async fn read_resource(&self, request: ReadResourceRequestParams, context: McpContext<RoleServer>) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.as_str();
-        if self.rt.enable_api_discovery && uri == "emcp://openapi" {
+        if self.rt.enable_api_discovery && uri == "emcp://openapi" && !self.rt.resources.iter().any(|x| x.uri == uri) {
             return Ok(ReadResourceResult::new(vec![ResourceContents::text(self.rt.openapi_document().to_string(), uri).with_mime_type("application/json")]).into());
         }
         if let Some(content) = self.rt.skill_catalog.as_ref().and_then(|cat| cat.read(uri)) {

@@ -98,14 +98,8 @@ async fn api_discovery_can_be_disabled() {
         .build()
         .unwrap();
     let s = TestServer::start(app, TestConfig::default()).await;
-    assert_eq!(
-        s.mcp(None)
-            .await
-            .list_tools()
-            .await
-            .iter()
-            .any(|tool| tool["name"] == "api_spec"),
-        false
-    );
+    let mcp = s.mcp(None).await;
+    assert!(!mcp.list_tools().await.iter().any(|tool| tool["name"] == "api_spec"));
+    assert!(!mcp.list_resources().await.iter().any(|resource| resource["uri"] == "emcp://openapi"));
     assert_eq!(s.rest().get("/openapi.json", None).await.0, 404);
 }
