@@ -573,6 +573,20 @@ fn spill_chunk_uri(ticket: &str, offset: u64) -> String {
 impl McpServer {
     fn tools(&self) -> Vec<Tool> {
         let mut out = vec![];
+        if self.rt.enable_api_discovery {
+            out.push(Tool::new(
+                "api_spec",
+                "Discover this application's JSON API. Start with the operation index; pass operation_id for one operation's schemas, or include_openapi=true for the full OpenAPI 3.1 document.",
+                object(&json!({
+                    "type": "object",
+                    "properties": {
+                        "operation_id": {"type": "string", "description": "Return details for one operation"},
+                        "include_openapi": {"type": "boolean", "description": "Include the full OpenAPI document"}
+                    },
+                    "additionalProperties": false
+                })),
+            ));
+        }
         for e in &self.rt.registry.entries {
             let Some(name) = &e.tool_name else { continue };
             let mut t = Tool::new(name.clone(), e.description, object(&e.input_schema));
@@ -835,6 +849,44 @@ impl ServerHandler for McpServer {
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, context: McpContext<RoleServer>) -> Result<CallToolResponse, McpError> {
+        if self.rt.enable_api_discovery && request.name == "api_spec" {
+            let args = request.arguments.unwrap_or_default();
+            let operation_id = args.get("operation_id").and_then(Value::as_str);
+            let include_openapi = args.get("include_openapi").and_then(Value::as_bool).unwrap_or(false);
+            let operations = self.rt.registry.entries.iter().filter_map(|entry| {
+                let (method, path) = entry.rest_route.as_ref()?;
+                if operation_id.is_some_and(|id| id != entry.name) { return None; }
+                Some(json!({
+                    "operation_id": entry.name,
+                    "method": method.as_str(),
+                    "path": path,
+                    "summary": entry.description,
+                    "mcp_tool": entry.tool_name,
+                    "requires_auth": entry.requires_auth
+                }))
+            }).collect::<Vec<_>>();
+            if operation_id.is_some() && operations.is_empty() {
+                return Err(McpError::invalid_params(format!("unknown REST operation_id {}", operation_id.unwrap()), None));
+            }
+            let mut response = json!({"operations": operations, "openapi_uri": "emcp://openapi"});
+            if let Some(id) = operation_id {
+                let entry = self.rt.registry.entries.iter().find(|entry| entry.name == id && entry.rest_route.is_some()).unwrap();
+                let (method, path) = entry.rest_route.as_ref().unwrap();
+                response["operation"] = json!({
+                    "operation_id": entry.name,
+                    "method": method.as_str(),
+                    "path": path,
+                    "summary": entry.description,
+                    "mcp_tool": entry.tool_name,
+                    "requires_auth": entry.requires_auth,
+                    "success_status": entry.success_status.as_u16(),
+                    "input_schema": entry.input_schema,
+                    "output_schema": entry.output_schema
+                });
+            }
+            if include_openapi { response["openapi"] = self.rt.openapi_document(); }
+            return Ok(tool_result(response).into());
+        }
         let Some(entry) = self.rt.registry.by_tool(&request.name).cloned() else {
             return Err(McpError::invalid_params(format!("unknown tool {}", request.name), None));
         };
@@ -904,6 +956,12 @@ impl ServerHandler for McpServer {
             }).collect()
         };
         out.resources = skills.into_iter()
+            .chain(self.rt.enable_api_discovery.then(|| {
+                let mut r = Resource::new("emcp://openapi", "openapi");
+                r.description = Some("OpenAPI 3.1 document for this application's registered REST operations".into());
+                r.mime_type = Some("application/json".into());
+                r
+            }))
             .chain(self.rt.resources.iter().map(|x| {
                 let mut r = Resource::new(x.uri, x.name);
                 r.description = Some(x.description.to_string());
@@ -916,6 +974,9 @@ impl ServerHandler for McpServer {
 
     async fn read_resource(&self, request: ReadResourceRequestParams, context: McpContext<RoleServer>) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.as_str();
+        if self.rt.enable_api_discovery && uri == "emcp://openapi" {
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(self.rt.openapi_document().to_string(), uri).with_mime_type("application/json")]).into());
+        }
         if let Some(content) = self.rt.skill_catalog.as_ref().and_then(|cat| cat.read(uri)) {
             let scope = if self.rt.auth.is_some() { CacheScope::Private } else { CacheScope::Public };
             return Ok(ReadResourceResult::new(vec![content]).with_ttl_ms(0).with_cache_scope(scope).into());

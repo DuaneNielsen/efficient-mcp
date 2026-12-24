@@ -616,6 +616,10 @@ async fn not_found(State(rt): State<Arc<Runtime>>, headers: HeaderMap) -> Respon
     error_response(&rt, &AppError::not_found("no such route"), &rid, None)
 }
 
+async fn openapi(State(rt): State<Arc<Runtime>>) -> Response {
+    json_response(StatusCode::OK, &rt.openapi_document())
+}
+
 /// The full router: application routes, custom HTTP routers, framework routes and the MCP endpoint.
 pub(crate) fn router(rt: Arc<Runtime>, mcp: MethodRouter<()>) -> Router {
     let mut by_path: BTreeMap<String, MethodRouter<()>> = BTreeMap::new();
@@ -636,6 +640,9 @@ pub(crate) fn router(rt: Arc<Runtime>, mcp: MethodRouter<()>) -> Router {
         .route("/_emcp/tasks/{ticket}/result", get(task_result))
         .route("/_emcp/events", get(events_route))
         .route("/v1/hooks/{event}", post(serve_http_hook));
+    if rt.enable_api_discovery {
+        app = app.route("/openapi.json", get(openapi)).route("/api/v1/openapi", get(openapi));
+    }
     let mcp_path = rt.config.framework.server.mcp.path.clone();
     let mut outer: Router<()> = Router::new();
     for (p, mr) in by_path {
