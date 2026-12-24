@@ -516,3 +516,9 @@ bounds (`storage.cache.max_bytes`, `hooks.queue.capacity`, `tasks.max_active`, `
 ## App-owned SQL
 
 Register numbered migrations during app construction and open the logical database during lifecycle startup. The parts-catalog example uses this flow for its startup counter. Handlers obtain the shared handle with `ctx.db(name)`. For parameter binding, transaction retries and backend selection, see the [database guide](database.md).
+
+## 12. API discovery
+
+Every application exposes the `api_spec` MCP tool by default. Call it without arguments for a compact index of registered REST operations. Pass `operation_id` to get that operation's input and output JSON Schemas, or pass `include_openapi: true` to include the complete OpenAPI 3.1 document. The same document is available at `GET /openapi.json`, `GET /api/v1/openapi`, and as the `emcp://openapi` MCP resource.
+
+The document is generated from registered handler routes, schemas, success statuses, and authentication requirements. GET and DELETE inputs appear as query or path parameters; other inputs are JSON request bodies. Apps can turn the built-in discovery surface off with `.api_discovery(false)`.

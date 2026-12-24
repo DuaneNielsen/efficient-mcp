@@ -35,6 +35,8 @@ mod context;
 mod error;
 mod events;
 mod handler;
+mod api_discovery;
+pub use api_discovery::ApiOperation;
 mod hooks;
 mod http_hooks;
 mod mcp;

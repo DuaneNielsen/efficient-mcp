@@ -243,3 +243,7 @@ Keep per run: the exact command, the commit tested, passed/failed/skipped counts
 skip), per-test timing and workload reports. A nextest profile with JUnit output
 (`.config/nextest.toml`: `[profile.ci.junit] path = "junit.xml"`, run with `--profile ci`) gives counts
 and timings to recompute the summary from.
+
+## 14. API discovery
+
+Check that `/openapi.json` and `/api/v1/openapi` return the same OpenAPI 3.1 document, and that each registered REST handler appears with its method, path, schemas, success response and auth requirement. Over MCP, verify `api_spec` returns the compact operation index, one operation's schemas when selected, and the full document when requested. Verify `emcp://openapi` is listed and readable. With `.api_discovery(false)`, the built-in tool, resource and REST document routes are absent.

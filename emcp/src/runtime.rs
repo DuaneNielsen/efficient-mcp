@@ -52,6 +52,7 @@ pub(crate) struct Runtime {
     pub skills: Arc<Vec<Skill>>,
     pub skill_catalog: Option<Arc<crate::skills::Catalog>>,
     pub resources: Arc<Vec<crate::app::Resource>>,
+    pub enable_api_discovery: bool,
     pub health: AtomicU8,
     pub events: crate::stream::EventStream,
     pub(crate) migrations: Arc<std::collections::BTreeMap<String, Vec<emcp_db::Migration>>>,
@@ -63,6 +64,10 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
+    pub(crate) fn openapi_document(&self) -> serde_json::Value {
+        crate::api_discovery::openapi_document(&self.identity, &self.registry)
+    }
+
     pub(crate) fn count_error(&self, outcome: crate::telemetry::RequestOutcome, code: &str) {
         use crate::telemetry::RequestOutcome;
         let (counts, instrument) = match outcome {
@@ -223,6 +228,7 @@ pub async fn start(mut app: App, src: ConfigSource) -> Result<Server, StartupErr
         skills: app.skills.clone(),
         skill_catalog: app.skill_catalog.clone(),
         resources: app.resources.clone(),
+        enable_api_discovery: app.enable_api_discovery,
         health: AtomicU8::new(STARTING),
         events,
         migrations: app.migrations.clone(),

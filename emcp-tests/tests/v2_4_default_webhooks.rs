@@ -181,7 +181,7 @@ async fn with_webhooks_is_idempotent_and_without_webhooks_opts_out() {
     let s_idem = TestServer::start(app_idem, TestConfig::default()).await;
     let m_idem = s_idem.mcp(Some("sess-idem")).await;
     let tools_idem = m_idem.list_tools().await;
-    assert_eq!(tools_idem.len(), 4, "expected 4 tools (1 app + 3 webhooks), got {tools_idem:?}");
+    assert_eq!(tools_idem.len(), 5, "expected 5 tools (API discovery + 1 app + 3 webhooks), got {tools_idem:?}");
     s_idem.stop().await;
 
     // 2. Calling `.without_webhooks()` removes all 3 built-in webhook tools from REST and MCP.
@@ -195,7 +195,7 @@ async fn with_webhooks_is_idempotent_and_without_webhooks_opts_out() {
 
     let tools_off = m_off.list_tools().await;
     let names_off: Vec<&str> = tools_off.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names_off, vec!["ping_and_emit"]);
+    assert_eq!(names_off, vec!["api_spec", "ping_and_emit"]);
 
     let (st, handlers_off) = s_off.rest().get("/_emcp/handlers", None).await;
     assert_eq!(st, 200);
@@ -228,6 +228,6 @@ async fn with_webhooks_is_idempotent_and_without_webhooks_opts_out() {
         .expect("re-enabled webhooks should build");
     let s_re = TestServer::start(app_reenabled, TestConfig::default()).await;
     let m_re = s_re.mcp(Some("sess-re")).await;
-    assert_eq!(m_re.list_tools().await.len(), 4);
+    assert_eq!(m_re.list_tools().await.len(), 5);
     s_re.stop().await;
 }

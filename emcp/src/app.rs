@@ -218,6 +218,7 @@ pub struct AppBuilder {
     resources: Vec<Resource>,
     telemetry_fields: Vec<&'static str>,
     enable_webhooks: bool,
+    enable_api_discovery: bool,
 }
 
 /// The immutable application passed to `run` or the test server.
@@ -244,6 +245,7 @@ pub struct App {
     pub(crate) skill_catalog: Option<Arc<crate::skills::Catalog>>,
     pub(crate) resources: Arc<Vec<Resource>>,
     pub(crate) telemetry_fields: Arc<Vec<&'static str>>,
+    pub(crate) enable_api_discovery: bool,
 }
 
 /// A typed callee that the application expected to register for direct composition.
@@ -371,6 +373,7 @@ impl AppBuilder {
             resources: vec![],
             telemetry_fields: vec![],
             enable_webhooks: true,
+            enable_api_discovery: true,
         }
     }
     fn register<H: Handler>(mut self, h: H, exposure: Exposure) -> Self {
@@ -608,6 +611,12 @@ impl AppBuilder {
         self.resources.push(Resource { uri, name, description, mime, read: Arc::new(read) });
         self
     }
+    /// Enables or disables the built-in API discovery tool, MCP resource, and OpenAPI REST document.
+    /// Discovery is enabled by default.
+    pub fn api_discovery(mut self, enabled: bool) -> Self {
+        self.enable_api_discovery = enabled;
+        self
+    }
     pub fn telemetry_fields(mut self, fields: &[&'static str]) -> Self {
         self.telemetry_fields.extend_from_slice(fields);
         self
@@ -652,6 +661,14 @@ impl AppBuilder {
                 }
             }
             reg.push(tid, e);
+        }
+        if self.enable_api_discovery {
+            if tools.contains("api_spec") {
+                return Err(BuildError::DuplicateTool("api_spec".into()));
+            }
+            if routes.contains("GET /openapi.json") || routes.contains("GET /api/v1/openapi") {
+                return Err(BuildError::DuplicateRoute("GET /openapi.json or GET /api/v1/openapi".into()));
+            }
         }
         let mut collections = HashSet::new();
         let mut type_names = HashSet::new();
@@ -725,6 +742,7 @@ impl AppBuilder {
             skill_catalog,
             resources: Arc::new(self.resources),
             telemetry_fields: Arc::new(self.telemetry_fields),
+            enable_api_discovery: self.enable_api_discovery,
         })
     }
 }
