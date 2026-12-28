@@ -26,9 +26,15 @@ jobs:
         run: rustup override set stable
       - name: Build workspace
         run: cargo build --workspace --locked
+      - name: Test documentation examples
+        run: cargo test --doc --workspace --locked
 
   workspace-tests:
-    name: Test workspace
+    name: Test workspace (shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -53,9 +59,9 @@ jobs:
             podman pull docker.io/library/postgres:17
           fi
       - name: Test workspace on SQLite and PostgreSQL
-        run: cargo nextest run --workspace --locked --profile ci
-      - name: Test documentation examples
-        run: cargo test --doc --workspace --locked
+        run: >-
+          cargo nextest run --workspace --locked --profile ci --test-threads 4
+          --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
 
   build-test:
     name: Build and test
