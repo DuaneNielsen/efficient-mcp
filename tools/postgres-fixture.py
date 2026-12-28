@@ -1,4 +1,4 @@
-"""Start one PostgreSQL server for this nextest process; remove it when that process exits."""
+"""Use the runner’s PostgreSQL sidecar or start a dedicated local container."""
 import os
 from pathlib import Path
 import secrets
@@ -11,6 +11,13 @@ import time
 
 
 def postgres_setup():
+    # Heimdall owns the sidecar and exports the URL file to every test process.
+    if "EMCP_TEST_PG_FILE" in os.environ:
+        config = Path(os.environ["EMCP_TEST_PG_FILE"])
+        if not config.read_text().endswith("/postgres"):
+            raise RuntimeError("PostgreSQL fixture URL must end in /postgres")
+        return
+
     # Hold a descriptor for this specific runner, including on interruption.
     pid = os.getppid()
     while pid > 1 and "nextest" not in Path(f"/proc/{pid}/comm").read_text():

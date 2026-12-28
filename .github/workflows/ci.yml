@@ -12,7 +12,7 @@ permissions:
 jobs:
   workspace-build:
     name: Build workspace
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, heimdall-ephemeral]
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3]
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, heimdall-ephemeral]
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
@@ -47,17 +47,10 @@ jobs:
           persist-credentials: false
       - name: Select stable Rust
         run: rustup override set stable
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: Prepare PostgreSQL fixture
+      - name: Check runner tools and PostgreSQL fixture
         run: |
-          if podman pull public.ecr.aws/docker/library/postgres:17; then
-            podman tag public.ecr.aws/docker/library/postgres:17 docker.io/library/postgres:17
-          else
-            podman pull docker.io/library/postgres:17
-          fi
+          cargo nextest --version
+          test -s "${EMCP_TEST_PG_FILE:?missing job-local PostgreSQL fixture}"
       - name: Test workspace on SQLite and PostgreSQL
         run: >-
           cargo nextest run --workspace --locked --profile ci --test-threads 4
@@ -67,7 +60,7 @@ jobs:
     name: Build and test
     needs: [workspace-build, workspace-tests]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, heimdall-ephemeral]
     steps:
       - name: Require both workspace jobs to pass
         env:
