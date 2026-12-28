@@ -12,8 +12,13 @@ impl Drop for Container {
     }
 }
 
-#[tokio::test]
-async fn bounded_checkout_unwind_and_shutdown() {
+fn postgres_config() -> (tokio_postgres::Config, Option<Container>) {
+    // The isolated CI runner supplies PostgreSQL without exposing a Podman socket.
+    if let Some(file) = std::env::var_os("EMCP_TEST_PG_FILE") {
+        let url = std::fs::read_to_string(file).expect("read job-local PostgreSQL URL");
+        return (url.parse().expect("parse job-local PostgreSQL URL"), None);
+    }
+
     let output = Command::new("podman")
         .args([
             "run",
@@ -51,6 +56,12 @@ async fn bounded_checkout_unwind_and_shutdown() {
         .port(port)
         .user("postgres")
         .password("bridge-fixture");
+    (config, Some(container))
+}
+
+#[tokio::test]
+async fn bounded_checkout_unwind_and_shutdown() {
+    let (config, _container) = postgres_config();
     let pool = PgPool::open(config, 1, Duration::from_millis(400)).unwrap();
     let worker_pool = pool.clone();
     tokio::task::spawn_blocking(move || {
@@ -72,6 +83,7 @@ async fn bounded_checkout_unwind_and_shutdown() {
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"deliberate unwind"));
         let mut next = worker_pool.checkout().unwrap();
         next.batch("DO $$ BEGIN IF EXISTS (SELECT FROM marker) THEN RAISE EXCEPTION 'leaked insert'; END IF; END $$".into()).unwrap();
+        next.batch("DROP TABLE marker".into()).unwrap();
     }).await.unwrap();
     pool.close();
     assert!(pool.checkout().is_err());

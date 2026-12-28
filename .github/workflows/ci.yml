@@ -10,9 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  build-test:
-    name: Build and test
-    runs-on: ubuntu-24.04
+  workspace-build:
+    name: Build workspace
+    runs-on: [self-hosted, linux, x64, heimdall-ephemeral]
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
@@ -24,20 +24,46 @@ jobs:
           persist-credentials: false
       - name: Select stable Rust
         run: rustup override set stable
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: Prepare PostgreSQL fixture
-        run: |
-          if podman pull public.ecr.aws/docker/library/postgres:17; then
-            podman tag public.ecr.aws/docker/library/postgres:17 docker.io/library/postgres:17
-          else
-            podman pull docker.io/library/postgres:17
-          fi
       - name: Build workspace
         run: cargo build --workspace --locked
-      - name: Test workspace on SQLite and PostgreSQL
-        run: cargo nextest run --workspace --locked --profile ci --test-threads 2
       - name: Test documentation examples
         run: cargo test --doc --workspace --locked
+
+  workspace-tests:
+    name: Test workspace (shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: [self-hosted, linux, x64, heimdall-ephemeral]
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select stable Rust
+        run: rustup override set stable
+      - name: Check runner tools and PostgreSQL fixture
+        run: |
+          cargo nextest --version
+          test -s "${EMCP_TEST_PG_FILE:?missing job-local PostgreSQL fixture}"
+      - name: Test workspace on SQLite and PostgreSQL
+        run: python3 tools/ci-tests.py ${{ matrix.shard }} ${{ strategy.job-total }}
+
+  build-test:
+    name: Build and test
+    needs: [workspace-build, workspace-tests]
+    if: always()
+    runs-on: [self-hosted, linux, x64, heimdall-ephemeral]
+    steps:
+      - name: Require both workspace jobs to pass
+        env:
+          BUILD_RESULT: ${{ needs.workspace-build.result }}
+          TEST_RESULT: ${{ needs.workspace-tests.result }}
+        run: |
+          test "$BUILD_RESULT" = success
+          test "$TEST_RESULT" = success
