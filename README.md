@@ -63,9 +63,16 @@ For deployment, see [application databases](guides/database.md), [authentication
 ```sh
 cargo build --workspace --locked
 cargo nextest run --workspace --profile ci --locked
+cargo test --doc --workspace --locked
 ```
 
 The full test suite uses Cargo Nextest and Podman on Linux. It starts a temporary PostgreSQL 17 container for the PostgreSQL cases.
+
+### Contributing from a fork
+
+Run the commands above on your own system before opening a pull request. Include the tested commit, commands, and results in the pull request description. Describe any failures or checks you could not run. Remove credentials and private data from logs before sharing them.
+
+Maintainers review the change and the submitted results first. Fork workflows do not run automatically. To run the required project checks after review, a maintainer can bring the reviewed changes onto a project branch.
 
 ## License
 
