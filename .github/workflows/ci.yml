@@ -34,15 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Split the largest test package in two. The last job picks up every
-        # other workspace member, including any newly added packages.
-        include:
-          - shard: 1
-            selection: --package emcp-tests --partition hash:1/2
-          - shard: 2
-            selection: --package emcp-tests --partition hash:2/2
-          - shard: 3
-            selection: --workspace --exclude emcp-tests
+        shard: [1, 2, 3]
     runs-on: [self-hosted, linux, x64, heimdall-ephemeral]
     timeout-minutes: 45
     env:
@@ -60,9 +52,7 @@ jobs:
           cargo nextest --version
           test -s "${EMCP_TEST_PG_FILE:?missing job-local PostgreSQL fixture}"
       - name: Test workspace on SQLite and PostgreSQL
-        run: >-
-          cargo nextest run --locked --profile ci --test-threads 4
-          ${{ matrix.selection }}
+        run: python3 tools/ci-tests.py ${{ matrix.shard }} ${{ strategy.job-total }}
 
   build-test:
     name: Build and test
